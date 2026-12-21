@@ -466,12 +466,12 @@ namespace HectorMods.FarmHelpers.Tasks
                 if (!distances.ContainsKey(candidate)
                     || this.TileStepCost(farm, candidate) < 0
                     || this.HasPlantedCrop(farm, candidate)
-                    || farm.warps.Exists(w => w.X == candidate.X && w.Y == candidate.Y))
+                    || farm.warps.Any(w => w.X == candidate.X && w.Y == candidate.Y))
                     continue;
                 List<Point> steps = this.ReconstructPath(parents, origin, candidate);
                 // The whole stroll path must stay out of the crops.
                 if (steps.Exists(t => this.HasPlantedCrop(farm, t)
-                    || farm.warps.Exists(w => w.X == t.X && w.Y == t.Y)))
+                    || farm.warps.Any(w => w.X == t.X && w.Y == t.Y)))
                     continue;
                 this.path.Clear();
                 foreach (Point stepTile in steps)
