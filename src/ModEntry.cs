@@ -32,6 +32,7 @@ namespace HectorMods.FarmHelpers
         private string pendingQuestionHelper;
         private bool pendingQuestionMenuSeen;
         private double pendingQuestionTimer;
+        private double waitingEnsureTimer;
 
         public override void Entry(IModHelper helper)
         {
@@ -329,12 +330,22 @@ namespace HectorMods.FarmHelpers
                 this.Valentina.Update(Game1.currentGameTime);
             }
 
-            this.gustavoWaiting = this.ManageWaitingNpc("Gustavo", this.gustavoWaiting,
-                this.State.GustavoHired, this.State.GustavoPaused, this.State.GustavoStartDay,
-                this.Config.GustavoStartTime, this.Config.GustavoEndTime, new Vector2(8, 24));
-            this.valentinaWaiting = this.ManageWaitingNpc("Valentina", this.valentinaWaiting,
-                this.State.ValentinaHired, this.State.ValentinaPaused, this.State.ValentinaStartDay,
-                this.Config.ValentinaStartTime, this.Config.ValentinaEndTime, new Vector2(10, 24));
+            // v0.5.1: waiting tiles are on the path right in front
+            // of the bus (BusStop is 35x30; road/path at y~10-11).
+            // v0.5.0 used (8,24)/(10,24): far south behind the
+            // fence, off-screen from the bus -- letter arrived but
+            // Héctor could not see them (2026-12-21 test).
+            this.waitingEnsureTimer -= Game1.currentGameTime.ElapsedGameTime.TotalSeconds;
+            if (this.waitingEnsureTimer <= 0)
+            {
+                this.waitingEnsureTimer = 1.0;
+                this.gustavoWaiting = this.ManageWaitingNpc("Gustavo", this.gustavoWaiting,
+                    this.State.GustavoHired, this.State.GustavoPaused, this.State.GustavoStartDay,
+                    this.Config.GustavoStartTime, this.Config.GustavoEndTime, new Vector2(15, 11));
+                this.valentinaWaiting = this.ManageWaitingNpc("Valentina", this.valentinaWaiting,
+                    this.State.ValentinaHired, this.State.ValentinaPaused, this.State.ValentinaStartDay,
+                    this.Config.ValentinaStartTime, this.Config.ValentinaEndTime, new Vector2(17, 11));
+            }
         }
 
         private NPC CreateHelperNpc(string name, GameLocation location, Vector2 tile)
@@ -453,15 +464,39 @@ namespace HectorMods.FarmHelpers
                 }
                 return null;
             }
-            if (waiting == null)
+            GameLocation busStop = Game1.getLocationFromName("BusStop");
+            if (busStop == null)
+                return waiting;
+            // v0.5.1 robust ensure (runs ~1x/sec): if the NPC was
+            // removed by a location update/warp, is in another
+            // location, or drifted far from the waiting tile,
+            // put them back. Never duplicate: drop any other
+            // same-name character already at the stop.
+            for (int i = busStop.characters.Count - 1; i >= 0; i--)
             {
-                GameLocation busStop = Game1.getLocationFromName("BusStop");
-                if (busStop == null)
-                    return null;
+                NPC other = busStop.characters[i];
+                if (other != null && other != waiting && other.Name == name)
+                {
+                    busStop.characters.RemoveAt(i);
+                    this.Monitor.Log($"{name}: removed duplicate waiting NPC at bus stop.", LogLevel.Info);
+                }
+            }
+            bool present = waiting != null
+                && waiting.currentLocation == busStop
+                && busStop.characters.Contains(waiting);
+            if (!present)
+            {
+                waiting?.currentLocation?.characters.Remove(waiting);
                 waiting = this.CreateHelperNpc(name, busStop, tile);
                 waiting.faceDirection(2);
                 busStop.addCharacter(waiting);
-                this.Monitor.Log($"{name} waiting at the bus stop ({(paused ? "paused" : hired ? "hired, starts next workday" : "not hired yet")}).", LogLevel.Info);
+                this.Monitor.Log($"{name} waiting at the bus stop tile {tile} ({(paused ? "paused" : hired ? "hired, starts next workday" : "not hired yet")}).", LogLevel.Info);
+            }
+            else if (Vector2.Distance(waiting.Tile, tile) > 2f)
+            {
+                waiting.Position = tile * Game1.tileSize;
+                waiting.faceDirection(2);
+                this.Monitor.Log($"{name} repositioned to bus stop waiting tile {tile}.", LogLevel.Info);
             }
             // Face the player when they come close.
             if (Game1.player != null && Game1.player.currentLocation == waiting.currentLocation
