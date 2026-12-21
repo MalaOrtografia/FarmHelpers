@@ -248,7 +248,12 @@ namespace HectorMods.FarmHelpers
             // v0.6.0 (Héctor): the acquisition notice must SHOW the
             // item image. This HUDMessage form is the vanilla
             // item-pickup one: icon + "+1 <name>".
-            Game1.addHUDMessage(new HUDMessage(marker.Name, 1, true, Color.White, marker));
+            Game1.addHUDMessage(new HUDMessage(marker.Name)
+            {
+                number = 1,
+                messageSubject = marker,
+                noIcon = false
+            });
             // And the player holds it up with both hands like an
             // achievement, with the explanation as its message.
             // Queued: on hire the dialogue box is still open, so it
