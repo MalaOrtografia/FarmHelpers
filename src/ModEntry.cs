@@ -112,9 +112,12 @@ namespace HectorMods.FarmHelpers
         /// <summary>
         /// Give the player each helper's chest marker once per save
         /// (matecito for Gustavo's harvest chest, taco for Valentina's
-        /// animal-products chest). Flags persist in save data, so no
-        /// duplicates on reload; if the inventory is full the item is
-        /// NOT marked given and delivery retries until it fits, so a
+        /// animal-products chest). Flags persist in save data; v0.3.2
+        /// also scans the player inventory AND every chest anywhere
+        /// before giving, so if the flags revert (closing without
+        /// sleeping) an existing marker is detected and never
+        /// duplicated. If the inventory is full the item is NOT
+        /// marked given and delivery retries until it fits, so a
         /// marker is never lost.
         /// </summary>
         private void TryGiveMarkers()
@@ -136,14 +139,28 @@ namespace HectorMods.FarmHelpers
         {
             if (alreadyGiven)
                 return false;
-            // Already carrying it (e.g. state lost): don't duplicate.
+            // Already carrying it (e.g. state flags reverted after
+            // closing without sleeping): don't duplicate.
             foreach (Item held in Game1.player.Items)
             {
-                if (held != null && held.ItemId == itemId)
+                if (held != null
+                    && (held.ItemId == itemId
+                        || held.QualifiedItemId == "(O)" + itemId
+                        || held.Name == itemId))
                 {
                     markGiven();
+                    this.Monitor.Log($"Marker {itemId} already in player inventory, not giving another.", LogLevel.Info);
                     return true;
                 }
+            }
+            // Already designating a chest somewhere (the usual case
+            // when flags revert): that marker counts as given.
+            var existingChest = ChestFinder.FindAnywhere(itemId, Game1.getFarm());
+            if (existingChest != null)
+            {
+                markGiven();
+                this.Monitor.Log($"Marker {itemId} already in a chest at {existingChest.Describe()}, not giving another.", LogLevel.Info);
+                return true;
             }
             Item marker = ItemRegistry.Create("(O)" + itemId);
             if (marker == null)
