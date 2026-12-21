@@ -14,5 +14,9 @@
   "report.valentina": "Valentina collected {{count}} animal products. Paid {{paid}}g.",
   "report.no-chest": "{{name}} has no chest: put the marker item in a chest.",
   "marker.matecito.received": "You received Gustavo's Matecito: put it in a chest and Gustavo will deposit the harvest there.",
-  "marker.taco.received": "You received Valentina's Taco: put it in a chest and Valentina will deposit animal products there."
+  "marker.taco.received": "You received Valentina's Taco: put it in a chest and Valentina will deposit animal products there.",
+  "chest.full.gustavo": "Gustavo's chest is full: make room or put his matecito in a bigger chest.",
+  "chest.full.valentina": "Valentina's chest is full: make room or put her taco in a bigger chest.",
+  "chest.missing.gustavo": "Gustavo could not find his chest: put his matecito in a chest so he can deposit the harvest there.",
+  "chest.missing.valentina": "Valentina could not find her chest: put her taco in a chest so she can deposit the products there."
 }

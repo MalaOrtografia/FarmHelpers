@@ -14,5 +14,9 @@
   "report.valentina": "Valentina recogió {{count}} productos animales. Cobró {{paid}}g.",
   "report.no-chest": "{{name}} no tiene baúl: poné su ítem marcador en un baúl.",
   "marker.matecito.received": "Recibiste el Matecito de Gustavo: ponelo en un baúl y Gustavo deposita ahí la cosecha.",
-  "marker.taco.received": "Recibiste el Taco de Valentina: ponelo en un baúl y Valentina deposita ahí los productos animales."
+  "marker.taco.received": "Recibiste el Taco de Valentina: ponelo en un baúl y Valentina deposita ahí los productos animales.",
+  "chest.full.gustavo": "El baúl de Gustavo está lleno: hacé lugar o poné su matecito en un baúl más grande.",
+  "chest.full.valentina": "El baúl de Valentina está lleno: hacé lugar o poné su taco en un baúl más grande.",
+  "chest.missing.gustavo": "Gustavo no encontró su baúl: poné su matecito en un baúl para que deposite ahí la cosecha.",
+  "chest.missing.valentina": "Valentina no encontró su baúl: poné su taco en un baúl para que deposite ahí los productos."
 }
