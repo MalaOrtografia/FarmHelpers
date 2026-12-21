@@ -1103,9 +1103,9 @@ namespace HectorMods.FarmHelpers.Tasks
                 solid.Add(new Point((int)pair.Key.X, (int)pair.Key.Y));
             }
             foreach (var feature in location.largeTerrainFeatures)
-                AddBoxTiles(solid, feature.boundingBox.Value);
+                AddBoxTiles(solid, feature.getBoundingBox());
             foreach (var clump in location.resourceClumps)
-                AddBoxTiles(solid, clump.boundingBox.Value);
+                AddBoxTiles(solid, clump.getBoundingBox());
             foreach (var building in location.buildings)
             {
                 Point door = new Point(
