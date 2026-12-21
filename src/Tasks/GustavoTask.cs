@@ -250,7 +250,6 @@ namespace HectorMods.FarmHelpers.Tasks
             Crop crop = dirt.crop;
             return crop != null
                 && !crop.dead.Value
-                && !crop.foragingCrop.Value
                 && crop.currentPhase.Value >= crop.phaseDays.Count - 1
                 && (!crop.fullyGrown.Value || crop.dayOfCurrentPhase.Value <= 0);
         }
