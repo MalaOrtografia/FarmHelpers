@@ -6,6 +6,7 @@ using StardewModdingAPI;
 using StardewValley;
 using StardewValley.Buildings;
 using StardewValley.Objects;
+using StardewValley.TerrainFeatures;
 using HectorMods.FarmHelpers.Helpers;
 
 namespace HectorMods.FarmHelpers.Tasks
@@ -25,6 +26,16 @@ namespace HectorMods.FarmHelpers.Tasks
     /// into the chest containing her taco marker when she finishes a building,
     /// carries 10+ products, or no work is left.
     ///
+    /// v0.2.1 break pose: at 12:00 Valentina no longer disappears. She
+    /// faces the camera and talks on her phone (sprite row 4, frames
+    /// 16-19: phone at her ear, speech bubble dots, mouth
+    /// opening/closing, free hand gesturing) while strolling slowly
+    /// around the farm (rows 5-6 are the same poses with one foot
+    /// raised, alternated for steps), never through crops. If the
+    /// break catches her inside a coop/barn she walks out first (or
+    /// strolls inside if the way out is blocked). At 14:00 she resumes
+    /// collecting from wherever she ended up.
+    ///
     /// No taco chest: products are NEVER lost. She keeps carrying them (and
     /// warns once a day in the log); if a chest appears she deposits there.
     /// At the end of her shift anything still carried goes to the taco chest
@@ -33,7 +44,7 @@ namespace HectorMods.FarmHelpers.Tasks
     /// </summary>
     public class ValentinaTask
     {
-        private enum State { Idle, Walking, CollectWait, DepositWait }
+        private enum State { Idle, Walking, CollectWait, DepositWait, Break }
         private enum Goal { None, Collect, EnterBuilding, ExitBuilding, GoDeposit }
 
         private sealed class WorkTarget
@@ -76,11 +87,24 @@ namespace HectorMods.FarmHelpers.Tasks
         private double walkAnimTimer;
         private int currentDirection = 2;
         private bool warnedNoChestToday;
+        private double breakTimer;
+        private readonly Random rng = new Random();
+        private Point breakAnchor;
+        private double strollWaitTimer;
+        private double strollTimer;
+        private double strollTimeout;
+        private double strideTimer;
+        private bool breakExiting;
+        // Break pose frames live in rows 4-6 of valentina.png (sheet is
+        // 64x224: 4 walking rows + phone-talking row + the same poses
+        // with left/right foot raised for strolling steps), frames 16-27.
+        private const int BreakFrameBase = 16;
 
         public NPC Npc { get; private set; }
         public int CollectedToday { get; private set; }
         public int CarryingCount => this.carry.Sum(item => item.Stack);
-        public bool IsWorking => this.Npc != null && this.state != State.Idle;
+        public bool IsWorking => this.Npc != null && this.state != State.Idle && this.state != State.Break;
+        public bool OnBreak { get; private set; }
 
         public ValentinaTask(IMonitor monitor, ModConfig config)
         {
@@ -93,6 +117,7 @@ namespace HectorMods.FarmHelpers.Tasks
             this.Npc = npc;
             this.Npc.controller = null; // never let a path controller move her
             farm.addCharacter(npc);
+            this.OnBreak = false;
             this.state = State.Idle;
             this.goal = Goal.None;
             this.rescanTimer = 0;
@@ -107,6 +132,7 @@ namespace HectorMods.FarmHelpers.Tasks
                 this.Monitor.Log($"Valentina leaving ({reason}){(this.carry.Count > 0 ? $", carrying {this.CarryingCount} products to deposit later" : "")}.", LogLevel.Info);
             this.Npc?.currentLocation?.characters.Remove(this.Npc);
             this.Npc = null;
+            this.OnBreak = false;
             this.path.Clear();
             this.state = State.Idle;
             this.goal = Goal.None;
@@ -237,7 +263,259 @@ namespace HectorMods.FarmHelpers.Tasks
                 case State.DepositWait:
                     this.UpdateDepositWait(location, dt);
                     break;
+                case State.Break:
+                    this.UpdateBreak(dt);
+                    break;
             }
+        }
+
+        /// <summary>
+        /// Lunch break (12:00-14:00): Valentina stays right where she is
+        /// (even inside a coop/barn), takes out her phone and talks,
+        /// facing the camera so the pose is visible. Whatever she was
+        /// heading to is dropped (re-scanned at 14:00; a product she was
+        /// about to collect is neither taken nor charged); products she
+        /// already carries stay carried, counters untouched.
+        /// </summary>
+        public void SetOnBreak(bool onBreak)
+        {
+            if (this.OnBreak == onBreak)
+                return;
+            this.OnBreak = onBreak;
+            this.breakTimer = 0;
+            if (this.Npc == null)
+                return;
+            if (onBreak)
+            {
+                this.path.Clear();
+                this.state = State.Break;
+                this.goal = Goal.None;
+                this.target = null;
+                this.pendingBuilding = null;
+                this.breakAnchor = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
+                this.strideTimer = 0;
+                this.breakExiting = false;
+                this.strollWaitTimer = 2.5; // first chat standing, then stroll
+                // Caught inside a coop/barn: walk out to stroll on the
+                // farm. If the way out cannot be pathed, she simply
+                // strolls inside instead of getting stuck.
+                GameLocation here = this.Npc.currentLocation;
+                if (here != null && here != Game1.getFarm())
+                {
+                    Warp exit = here.warps.FirstOrDefault(w => w.TargetName == "Farm")
+                                ?? here.warps.FirstOrDefault();
+                    if (exit != null && this.TryPathTo(here, new Point(exit.X, exit.Y)))
+                    {
+                        this.breakExiting = true;
+                        this.strollWaitTimer = 0;
+                    }
+                }
+                this.currentDirection = 2; // face the camera
+                this.Npc.faceDirection(2);
+                if (this.Npc.Sprite != null)
+                    this.Npc.Sprite.CurrentFrame = BreakFrameBase;
+                this.Monitor.Log($"Valentina on lunch break in {this.Npc.currentLocation?.Name} at tile {this.Npc.Tile}: phone out, talking and strolling until 14:00{(this.carry.Count > 0 ? $", still carrying {this.CarryingCount} products" : "")}.", LogLevel.Info);
+            }
+            else
+            {
+                this.path.Clear();
+                this.breakExiting = false;
+                this.state = State.Idle;
+                this.goal = Goal.None;
+                this.rescanTimer = 0;
+                if (this.Npc.Sprite != null)
+                    this.Npc.Sprite.CurrentFrame = this.SpriteRow() * 4;
+                this.Monitor.Log($"Valentina hung up the phone in {this.Npc.currentLocation?.Name} at tile {this.Npc.Tile}, back to work from there.", LogLevel.Info);
+            }
+        }
+
+        private void UpdateBreak(double dt)
+        {
+            GameLocation location = this.Npc.currentLocation;
+            bool strolling = location != null && this.UpdateStroll(location, dt);
+
+            // Talking cycle: 4 frames at ~0.45s each (mouth opens and
+            // closes, speech-bubble dots grow, free hand gestures).
+            // While strolling, the same poses alternate with the
+            // foot-raised rows so her legs step as she walks.
+            this.breakTimer += dt;
+            int frame = (int)(this.breakTimer / 0.45) % 4;
+            int strideRow = 0;
+            if (strolling)
+            {
+                this.strideTimer += dt;
+                int step = (int)(this.strideTimer / 0.38) % 4;
+                strideRow = step == 1 ? 1 : step == 3 ? 2 : 0;
+            }
+            else
+            {
+                this.strideTimer = 0;
+            }
+            if (this.Npc.Sprite != null)
+                this.Npc.Sprite.CurrentFrame = BreakFrameBase + strideRow * 4 + frame;
+        }
+
+        /// <summary>
+        /// Slow lunch stroll while on the phone: walk a few tiles, stand
+        /// chatting a while, walk a bit more. Destinations stay near
+        /// where the break started (or outside the building she came
+        /// out of) and paths never cross planted crops or warp tiles;
+        /// if a leg gets blocked it is abandoned, never forced.
+        /// Returns true while actually walking.
+        /// </summary>
+        private bool UpdateStroll(GameLocation location, double dt)
+        {
+            if (this.strollWaitTimer > 0)
+            {
+                this.strollWaitTimer -= dt;
+                return false;
+            }
+            if (this.path.Count == 0)
+            {
+                if (this.breakExiting)
+                {
+                    // Reached the exit warp: step outside and stroll there.
+                    this.breakExiting = false;
+                    Building building = Game1.getFarm().buildings
+                        .FirstOrDefault(b => b.indoors.Value == location);
+                    Point outside = building != null
+                        ? new Point(this.DoorTile(building).X, this.DoorTile(building).Y + 1)
+                        : new Point(66, 15);
+                    this.Monitor.Log("Valentina stepped outside for her lunch stroll, still on the phone.", LogLevel.Info);
+                    this.TransferTo(Game1.getFarm(), outside);
+                    this.breakAnchor = outside;
+                    this.strollWaitTimer = 2.0;
+                    return false;
+                }
+                if (!this.TryPickStrollDestination(location))
+                {
+                    this.strollWaitTimer = 5.0; // nowhere nice to stroll; chat here
+                    return false;
+                }
+            }
+
+            this.strollTimer += dt;
+            if (this.strollTimer > this.strollTimeout)
+            {
+                this.path.Clear();
+                this.breakExiting = false; // stroll wherever she is instead
+                this.breakAnchor = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
+                this.strollWaitTimer = 3.0;
+                return false;
+            }
+
+            while (this.path.Count > 0)
+            {
+                Point waypointTile = this.path.Peek();
+                Vector2 waypoint = new Vector2(waypointTile.X * Game1.tileSize, waypointTile.Y * Game1.tileSize);
+                if (Vector2.Distance(this.Npc.Position, waypoint) > 2f)
+                    break;
+                this.Npc.Position = waypoint;
+                this.path.Dequeue();
+            }
+            if (this.path.Count == 0)
+            {
+                if (!this.breakExiting)
+                    this.strollWaitTimer = 4.0 + this.rng.NextDouble() * 5.0;
+                return false;
+            }
+
+            Point nextTile = this.path.Peek();
+            if (this.TileStepCost(location, nextTile) < 0
+                || (!this.breakExiting && this.HasPlantedCrop(location, nextTile)))
+            {
+                this.path.Clear();
+                this.breakExiting = false;
+                this.breakAnchor = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
+                this.strollWaitTimer = 3.0;
+                return false;
+            }
+            Vector2 dest = new Vector2(nextTile.X * Game1.tileSize, nextTile.Y * Game1.tileSize);
+            Vector2 step = dest - this.Npc.Position;
+            float stepDistance = step.Length();
+            // Strolling pace: half her working walk speed, phone in hand.
+            float maxStep = (float)(Math.Max(0.4, this.Config.WalkTilesPerSecond * 0.5) * Game1.tileSize * dt);
+            if (stepDistance > 0.01f)
+            {
+                this.Npc.Position += step / stepDistance * Math.Min(stepDistance, maxStep);
+                return true;
+            }
+            return false;
+        }
+
+        private bool TryPickStrollDestination(GameLocation location)
+        {
+            Point origin = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
+            var distances = new Dictionary<Point, int>();
+            var parents = new Dictionary<Point, Point>();
+            this.RunDijkstra(location, origin, distances, parents);
+
+            for (int attempt = 0; attempt < 12; attempt++)
+            {
+                var candidate = new Point(
+                    this.breakAnchor.X + this.rng.Next(-8, 9),
+                    this.breakAnchor.Y + this.rng.Next(-8, 9));
+                double fromHere = Vector2.Distance(origin.ToVector2(), candidate.ToVector2());
+                if (fromHere < 3 || fromHere > 10)
+                    continue;
+                if (!distances.ContainsKey(candidate)
+                    || this.TileStepCost(location, candidate) < 0
+                    || this.HasPlantedCrop(location, candidate)
+                    || location.warps.Exists(w => w.X == candidate.X && w.Y == candidate.Y))
+                    continue;
+                List<Point> steps = this.ReconstructPath(parents, origin, candidate);
+                // The whole stroll path must stay out of the crops.
+                if (steps.Exists(t => this.HasPlantedCrop(location, t)
+                    || location.warps.Exists(w => w.X == t.X && w.Y == t.Y)))
+                    continue;
+                this.path.Clear();
+                foreach (Point stepTile in steps)
+                    this.path.Enqueue(stepTile);
+                this.strollTimer = 0;
+                this.strollTimeout = 8.0 + this.path.Count * 2.5;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Path straight to a tile (used to leave a building for the break).</summary>
+        private bool TryPathTo(GameLocation location, Point destination)
+        {
+            Point origin = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
+            var distances = new Dictionary<Point, int>();
+            var parents = new Dictionary<Point, Point>();
+            this.RunDijkstra(location, origin, distances, parents);
+            if (!distances.ContainsKey(destination))
+            {
+                // Warp tiles are sometimes impassable: head for a tile
+                // next to it instead, she steps out from there.
+                Point? adjacent = null;
+                foreach (Point stand in this.StandTiles(destination))
+                {
+                    if (stand != destination && distances.ContainsKey(stand))
+                    {
+                        adjacent = stand;
+                        break;
+                    }
+                }
+                if (adjacent == null)
+                    return false;
+                destination = adjacent.Value;
+            }
+            this.path.Clear();
+            foreach (Point stepTile in this.ReconstructPath(parents, origin, destination))
+                this.path.Enqueue(stepTile);
+            this.strollTimer = 0;
+            this.strollTimeout = 8.0 + this.path.Count * 2.5;
+            return true;
+        }
+
+        private bool HasPlantedCrop(GameLocation location, Point tile)
+        {
+            var key = new Vector2(tile.X, tile.Y);
+            return location.terrainFeatures.TryGetValue(key, out TerrainFeature feature)
+                && feature is HoeDirt dirt
+                && dirt.crop != null;
         }
 
         private void UpdateIdle(GameLocation location, double dt)

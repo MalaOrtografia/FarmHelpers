@@ -17,6 +17,14 @@ namespace HectorMods.FarmHelpers.Tasks
     /// the next tile at a fixed tiles/second speed, then waits SecondsPerTile next to a
     /// crop before watering exactly ONE crop. The next crop is only targeted after that.
     ///
+    /// v0.2.1 break pose: at 12:00 Gustavo no longer disappears. He stops
+    /// where he is, faces the camera and drinks mate (sprite row 4, frames
+    /// 16-19: mate low, raised to his mouth, sipping with eyes closed,
+    /// lowering it), thermos in the other hand. He also strolls slowly
+    /// around the farm while drinking (rows 5-6 are the same poses with
+    /// one foot raised, alternated for steps), never through crops, and
+    /// at 14:00 resumes work from wherever he ended up.
+    ///
     /// v0.1.2 routing: there is no fixed queue sorted from the spawn point (that made
     /// Gustavo criss-cross the field, end to end). After every watering he re-scans
     /// and picks the dry crop nearest to his CURRENT position, measured by real
@@ -29,7 +37,7 @@ namespace HectorMods.FarmHelpers.Tasks
     /// </summary>
     public class GustavoTask
     {
-        private enum State { Idle, Walking, WateringWait }
+        private enum State { Idle, Walking, WateringWait, Break }
 
         private readonly IMonitor Monitor;
         private readonly ModConfig Config;
@@ -51,11 +59,23 @@ namespace HectorMods.FarmHelpers.Tasks
         private double targetTimeout = 30.0;
         private double walkAnimTimer;
         private int currentDirection = 2;
+        private double breakTimer;
+        private readonly Random rng = new Random();
+        private Point breakAnchor;
+        private double strollWaitTimer;
+        private double strollTimer;
+        private double strollTimeout;
+        private double strideTimer;
+        // Break pose frames live in rows 4-6 of gustavo.png (sheet is
+        // 64x224: 4 walking rows + mate-drinking row + the same poses
+        // with left/right foot raised for strolling steps), frames 16-27.
+        private const int BreakFrameBase = 16;
 
         public NPC Npc { get; private set; }
         public int WateredToday { get; private set; }
         public int HarvestedToday { get; private set; }
-        public bool IsWorking => this.Npc != null && this.state != State.Idle;
+        public bool IsWorking => this.Npc != null && this.state != State.Idle && this.state != State.Break;
+        public bool OnBreak { get; private set; }
 
         public GustavoTask(IMonitor monitor, ModConfig config)
         {
@@ -68,6 +88,7 @@ namespace HectorMods.FarmHelpers.Tasks
             this.Npc = npc;
             this.Npc.controller = null; // never let a path controller move him
             farm.addCharacter(npc);
+            this.OnBreak = false;
             this.state = State.Idle;
             this.rescanTimer = 0;
             this.path.Clear();
@@ -80,6 +101,7 @@ namespace HectorMods.FarmHelpers.Tasks
         {
             this.Npc?.currentLocation?.characters.Remove(this.Npc);
             this.Npc = null;
+            this.OnBreak = false;
             this.path.Clear();
             this.state = State.Idle;
         }
@@ -284,7 +306,181 @@ namespace HectorMods.FarmHelpers.Tasks
                 case State.WateringWait:
                     this.UpdateWateringWait(farm, dt);
                     break;
+                case State.Break:
+                    this.UpdateBreak(dt);
+                    break;
             }
+        }
+
+        /// <summary>
+        /// Lunch break (12:00-14:00): Gustavo stays right where he is,
+        /// puts the watering can away, takes out his mate and thermos and
+        /// drinks, facing the camera so the pose is visible. Whatever crop
+        /// he was heading to is dropped (it is re-scanned at 14:00 if still
+        /// dry); the day's counters are untouched.
+        /// </summary>
+        public void SetOnBreak(bool onBreak)
+        {
+            if (this.OnBreak == onBreak)
+                return;
+            this.OnBreak = onBreak;
+            this.breakTimer = 0;
+            if (this.Npc == null)
+                return;
+            if (onBreak)
+            {
+                this.path.Clear();
+                this.breakAnchor = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
+                this.strollWaitTimer = 2.5; // first sip standing, then stroll
+                this.strideTimer = 0;
+                this.state = State.Break;
+                this.currentDirection = 2; // face the camera
+                this.Npc.faceDirection(2);
+                if (this.Npc.Sprite != null)
+                    this.Npc.Sprite.CurrentFrame = BreakFrameBase;
+                this.Monitor.Log($"Gustavo on lunch break at tile {this.Npc.Tile}: mate and thermos out, drinking and strolling around the farm until 14:00.", LogLevel.Info);
+            }
+            else
+            {
+                this.path.Clear();
+                this.state = State.Idle;
+                this.rescanTimer = 0;
+                if (this.Npc.Sprite != null)
+                    this.Npc.Sprite.CurrentFrame = this.SpriteRow() * 4;
+                this.Monitor.Log($"Gustavo finished his mate at tile {this.Npc.Tile}, back to work from there.", LogLevel.Info);
+            }
+        }
+
+        private void UpdateBreak(double dt)
+        {
+            GameLocation farm = this.Npc.currentLocation;
+            bool strolling = this.UpdateStroll(farm, dt);
+
+            // Sip cycle (~4.8s): mate low -> raised -> sipping (bobbing
+            // between the two raised frames) -> lowering -> rest, repeat.
+            // While strolling, the same poses alternate with the
+            // foot-raised rows so his legs step as he walks.
+            this.breakTimer += dt;
+            double phase = this.breakTimer % 4.8;
+            int frame;
+            if (phase < 0.8) frame = 0;       // mate held low
+            else if (phase < 1.4) frame = 1;  // raised to his mouth
+            else if (phase < 2.0) frame = 2;  // sipping, eyes closed
+            else if (phase < 2.6) frame = 1;  // bob down
+            else if (phase < 3.2) frame = 2;  // sip again
+            else if (phase < 4.0) frame = 3;  // lowering it, content
+            else frame = 0;                   // rest before the next sip
+            int strideRow = 0;
+            if (strolling)
+            {
+                this.strideTimer += dt;
+                int step = (int)(this.strideTimer / 0.38) % 4;
+                strideRow = step == 1 ? 1 : step == 3 ? 2 : 0;
+            }
+            else
+            {
+                this.strideTimer = 0;
+            }
+            if (this.Npc.Sprite != null)
+                this.Npc.Sprite.CurrentFrame = BreakFrameBase + strideRow * 4 + frame;
+        }
+
+        /// <summary>
+        /// Slow lunch stroll: walk a few tiles, stand drinking a while,
+        /// walk a bit more. Destinations stay near where the break
+        /// started and paths never cross planted crops or warp tiles;
+        /// if a leg gets blocked it is abandoned, never forced.
+        /// Returns true while actually walking.
+        /// </summary>
+        private bool UpdateStroll(GameLocation farm, double dt)
+        {
+            if (this.strollWaitTimer > 0)
+            {
+                this.strollWaitTimer -= dt;
+                return false;
+            }
+            if (this.path.Count == 0 && !this.TryPickStrollDestination(farm))
+            {
+                this.strollWaitTimer = 5.0; // nowhere nice to stroll; sip here
+                return false;
+            }
+
+            this.strollTimer += dt;
+            if (this.strollTimer > this.strollTimeout)
+            {
+                this.path.Clear();
+                this.strollWaitTimer = 3.0;
+                return false;
+            }
+
+            while (this.path.Count > 0)
+            {
+                Point waypointTile = this.path.Peek();
+                Vector2 waypoint = new Vector2(waypointTile.X * Game1.tileSize, waypointTile.Y * Game1.tileSize);
+                if (Vector2.Distance(this.Npc.Position, waypoint) > 2f)
+                    break;
+                this.Npc.Position = waypoint;
+                this.path.Dequeue();
+            }
+            if (this.path.Count == 0)
+            {
+                this.strollWaitTimer = 4.0 + this.rng.NextDouble() * 5.0;
+                return false;
+            }
+
+            Point nextTile = this.path.Peek();
+            if (this.TileStepCost(farm, nextTile) < 0 || this.HasPlantedCrop(farm, nextTile))
+            {
+                this.path.Clear();
+                this.strollWaitTimer = 3.0;
+                return false;
+            }
+            Vector2 destination = new Vector2(nextTile.X * Game1.tileSize, nextTile.Y * Game1.tileSize);
+            Vector2 step = destination - this.Npc.Position;
+            float stepDistance = step.Length();
+            // Strolling pace: half his working walk speed, mate in hand.
+            float maxStep = (float)(Math.Max(0.4, this.Config.WalkTilesPerSecond * 0.5) * Game1.tileSize * dt);
+            if (stepDistance > 0.01f)
+            {
+                this.Npc.Position += step / stepDistance * Math.Min(stepDistance, maxStep);
+                return true;
+            }
+            return false;
+        }
+
+        private bool TryPickStrollDestination(GameLocation farm)
+        {
+            Point origin = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
+            var distances = new Dictionary<Point, int>();
+            var parents = new Dictionary<Point, Point>();
+            this.RunDijkstra(farm, origin, distances, parents);
+
+            for (int attempt = 0; attempt < 12; attempt++)
+            {
+                var candidate = new Point(
+                    this.breakAnchor.X + this.rng.Next(-8, 9),
+                    this.breakAnchor.Y + this.rng.Next(-8, 9));
+                double fromHere = Vector2.Distance(origin.ToVector2(), candidate.ToVector2());
+                if (fromHere < 3 || fromHere > 10)
+                    continue;
+                if (!distances.ContainsKey(candidate)
+                    || this.TileStepCost(farm, candidate) < 0
+                    || this.HasPlantedCrop(farm, candidate)
+                    || farm.warps.Exists(w => w.X == candidate.X && w.Y == candidate.Y))
+                    continue;
+                List<Point> steps = this.ReconstructPath(parents, origin, candidate);
+                // The whole stroll path must stay out of the crops.
+                if (steps.Exists(t => this.HasPlantedCrop(farm, t)
+                    || farm.warps.Exists(w => w.X == t.X && w.Y == t.Y)))
+                    continue;
+                this.path.Clear();
+                foreach (Point stepTile in steps)
+                    this.path.Enqueue(stepTile);
+                this.strollTimer = 0;
+                this.strollTimeout = 8.0 + this.path.Count * 2.5;
+                return true;
+            }
+            return false;
         }
 
         private void UpdateIdle(GameLocation farm, double dt)
