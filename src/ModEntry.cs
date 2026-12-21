@@ -18,7 +18,6 @@ namespace HectorMods.FarmHelpers
         private HelperState State = new HelperState();
         private GustavoTask Gustavo;
         private ValentinaTask Valentina;
-        private bool GustavoSpawnedToday;
 
         public override void Entry(IModHelper helper)
         {
@@ -122,7 +121,6 @@ namespace HectorMods.FarmHelpers
         {
             this.Gustavo.ResetDay();
             this.Valentina.ResetDay();
-            this.GustavoSpawnedToday = false;
 
             // hiring letter: day 3 of spring year 1, or next day on an existing save
             bool letterDue = !this.State.LetterSent
@@ -137,49 +135,85 @@ namespace HectorMods.FarmHelpers
             }
         }
 
+        /// <summary>
+        /// A helper works inside their shift, outside their lunch break
+        /// (12:00-14:00 by default), on work days, when hired (or always in
+        /// prototype mode). During the break they leave and come back at
+        /// 14:00: despawn/respawn is simpler and more robust than parking
+        /// them somewhere, and their daily counters/carried products live in
+        /// the task objects, so nothing is lost across the break.
+        /// </summary>
+        private bool ShouldWork(int startTime, int endTime, int breakStart, int breakEnd, bool hired, bool paused)
+        {
+            return this.IsWorkDay()
+                && Game1.timeOfDay >= startTime
+                && Game1.timeOfDay < endTime
+                && !(Game1.timeOfDay >= breakStart && Game1.timeOfDay < breakEnd)
+                && (hired && !paused || this.Config.PrototypeMode);
+        }
+
         private void OnUpdateTicked(object sender, UpdateTickedEventArgs e)
         {
             if (!Context.IsWorldReady)
                 return;
 
-            bool gustavoShouldWork = this.IsWorkDay()
-                && Game1.timeOfDay >= this.Config.GustavoStartTime
-                && Game1.timeOfDay < this.Config.GustavoEndTime
-                && !(Game1.timeOfDay >= this.Config.GustavoMateBreakStart
-                     && Game1.timeOfDay < this.Config.GustavoMateBreakEnd)
-                && (this.State.GustavoHired && !this.State.GustavoPaused || this.Config.PrototypeMode);
+            GameLocation farm = Game1.getFarm();
 
-            if (gustavoShouldWork && !this.GustavoSpawnedToday)
+            bool gustavoShouldWork = this.ShouldWork(
+                this.Config.GustavoStartTime, this.Config.GustavoEndTime,
+                this.Config.GustavoBreakStart, this.Config.GustavoBreakEnd,
+                this.State.GustavoHired, this.State.GustavoPaused);
+            if (gustavoShouldWork && this.Gustavo.Npc == null)
             {
-                GameLocation farm = Game1.getFarm();
-                NPC npc = this.CreateHelperNpc("Gustavo", farm);
-                this.Gustavo.Spawn(farm, npc);
-                this.GustavoSpawnedToday = true;
+                this.Gustavo.Spawn(farm, this.CreateHelperNpc("Gustavo", farm, new Vector2(64, 15)));
             }
-            else if (!gustavoShouldWork && this.Gustavo.Npc != null
-                     && Game1.timeOfDay >= this.Config.GustavoEndTime)
+            else if (!gustavoShouldWork && this.Gustavo.Npc != null)
             {
+                bool onBreak = Game1.timeOfDay >= this.Config.GustavoBreakStart
+                    && Game1.timeOfDay < this.Config.GustavoBreakEnd;
+                this.Monitor.Log(onBreak
+                    ? "Gustavo on lunch break until 14:00."
+                    : "Gustavo finished for today.", LogLevel.Info);
                 this.Gustavo.Despawn();
+            }
+
+            bool valentinaShouldWork = this.ShouldWork(
+                this.Config.ValentinaStartTime, this.Config.ValentinaEndTime,
+                this.Config.ValentinaBreakStart, this.Config.ValentinaBreakEnd,
+                this.State.ValentinaHired, this.State.ValentinaPaused);
+            if (valentinaShouldWork && this.Valentina.Npc == null)
+            {
+                this.Valentina.Spawn(farm, this.CreateHelperNpc("Valentina", farm, new Vector2(66, 15)));
+            }
+            else if (!valentinaShouldWork && this.Valentina.Npc != null)
+            {
+                bool onBreak = Game1.timeOfDay >= this.Config.ValentinaBreakStart
+                    && Game1.timeOfDay < this.Config.ValentinaBreakEnd;
+                this.Valentina.Despawn(onBreak ? "lunch break until 14:00" : "finished for today");
             }
 
             if (this.Gustavo.Npc != null)
                 this.Gustavo.Update(Game1.currentGameTime);
+            if (this.Valentina.Npc != null)
+                this.Valentina.Update(Game1.currentGameTime);
         }
 
-        private NPC CreateHelperNpc(string name, GameLocation location)
+        private NPC CreateHelperNpc(string name, GameLocation location, Vector2 tile)
         {
             // AnimatedSprite takes the asset name in 1.6; the texture itself is
             // provided through OnAssetRequested (Characters/<name>).
             Texture2D portrait = this.Helper.GameContent.Load<Texture2D>($"Portraits/{name}");
             var sprite = new AnimatedSprite($"Characters/{name}", 0, 16, 32);
             // spawn at the farmhouse door area; phase 2: walk in from the bus stop path
-            Vector2 tile = new Vector2(64, 15);
             var npc = new NPC(sprite, tile * Game1.tileSize, location.Name, 2, name, false, portrait);
             return npc;
         }
 
         private void OnDayEnding(object sender, DayEndingEventArgs e)
         {
+            // Safety net first: anything Valentina still carries gets
+            // deposited (taco chest / player / debris), never lost.
+            this.Valentina.EndOfShift(Game1.getFarm());
             int gustavoPay = this.Gustavo.ChargeForToday();
             int valentinaPay = this.Valentina.ChargeForToday();
             if (gustavoPay > 0)
@@ -202,6 +236,7 @@ namespace HectorMods.FarmHelpers
                 })));
             }
             this.Gustavo.Despawn();
+            this.Valentina.Despawn("day ended");
             this.SaveState();
         }
 
@@ -211,7 +246,7 @@ namespace HectorMods.FarmHelpers
         }
 
         // TODO phase 2: bus-stop hiring dialogue (hire each separately, receive marker item),
-        // pause/fire by talking, Valentina walking into coops/barns, Gustavo harvesting into
-        // the matecito chest, rain behaviour (harvest only), GMCM config menu.
+        // pause/fire by talking, Gustavo harvesting into the matecito chest,
+        // rain behaviour (harvest only), GMCM config menu.
     }
 }
