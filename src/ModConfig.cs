@@ -7,8 +7,9 @@ namespace HectorMods.FarmHelpers
 
         // Both helpers work 7:00-19:00 with a lunch break 12:00-14:00
         // (v0.2.0, replacing Gustavo's old 10:00-10:20 mate break and the
-        // old 13:00 / 11:00 end times). During the break they leave and
-        // come back at 14:00.
+        // old 13:00 / 11:00 end times). During the break they stay on
+        // the farm (Gustavo drinking mate, Valentina on her phone, both
+        // strolling slowly) and resume work at 14:00.
         public int GustavoStartTime { get; set; } = 700;
         public int GustavoEndTime { get; set; } = 1900;
         public int GustavoBreakStart { get; set; } = 1200;

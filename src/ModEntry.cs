@@ -136,20 +136,24 @@ namespace HectorMods.FarmHelpers
         }
 
         /// <summary>
-        /// A helper works inside their shift, outside their lunch break
-        /// (12:00-14:00 by default), on work days, when hired (or always in
-        /// prototype mode). During the break they leave and come back at
-        /// 14:00: despawn/respawn is simpler and more robust than parking
-        /// them somewhere, and their daily counters/carried products live in
-        /// the task objects, so nothing is lost across the break.
+        /// A helper is present for their whole shift (7:00-19:00 by
+        /// default) on work days, when hired (or always in prototype
+        /// mode). The lunch break (12:00-14:00) no longer despawns them
+        /// (v0.2.1): Gustavo stays drinking mate and Valentina stays
+        /// talking on her phone, both strolling slowly around the farm,
+        /// and at 14:00 they resume work from wherever they are.
         /// </summary>
-        private bool ShouldWork(int startTime, int endTime, int breakStart, int breakEnd, bool hired, bool paused)
+        private bool ShouldBePresent(int startTime, int endTime, bool hired, bool paused)
         {
             return this.IsWorkDay()
                 && Game1.timeOfDay >= startTime
                 && Game1.timeOfDay < endTime
-                && !(Game1.timeOfDay >= breakStart && Game1.timeOfDay < breakEnd)
                 && (hired && !paused || this.Config.PrototypeMode);
+        }
+
+        private bool IsOnBreak(int breakStart, int breakEnd)
+        {
+            return Game1.timeOfDay >= breakStart && Game1.timeOfDay < breakEnd;
         }
 
         private void OnUpdateTicked(object sender, UpdateTickedEventArgs e)
@@ -159,43 +163,42 @@ namespace HectorMods.FarmHelpers
 
             GameLocation farm = Game1.getFarm();
 
-            bool gustavoShouldWork = this.ShouldWork(
+            bool gustavoPresent = this.ShouldBePresent(
                 this.Config.GustavoStartTime, this.Config.GustavoEndTime,
-                this.Config.GustavoBreakStart, this.Config.GustavoBreakEnd,
                 this.State.GustavoHired, this.State.GustavoPaused);
-            if (gustavoShouldWork && this.Gustavo.Npc == null)
+            if (gustavoPresent && this.Gustavo.Npc == null)
             {
                 this.Gustavo.Spawn(farm, this.CreateHelperNpc("Gustavo", farm, new Vector2(64, 15)));
             }
-            else if (!gustavoShouldWork && this.Gustavo.Npc != null)
+            else if (!gustavoPresent && this.Gustavo.Npc != null)
             {
-                bool onBreak = Game1.timeOfDay >= this.Config.GustavoBreakStart
-                    && Game1.timeOfDay < this.Config.GustavoBreakEnd;
-                this.Monitor.Log(onBreak
-                    ? "Gustavo on lunch break until 14:00."
-                    : "Gustavo finished for today.", LogLevel.Info);
+                this.Monitor.Log("Gustavo finished for today.", LogLevel.Info);
                 this.Gustavo.Despawn();
             }
+            if (this.Gustavo.Npc != null)
+            {
+                this.Gustavo.SetOnBreak(this.IsOnBreak(
+                    this.Config.GustavoBreakStart, this.Config.GustavoBreakEnd));
+                this.Gustavo.Update(Game1.currentGameTime);
+            }
 
-            bool valentinaShouldWork = this.ShouldWork(
+            bool valentinaPresent = this.ShouldBePresent(
                 this.Config.ValentinaStartTime, this.Config.ValentinaEndTime,
-                this.Config.ValentinaBreakStart, this.Config.ValentinaBreakEnd,
                 this.State.ValentinaHired, this.State.ValentinaPaused);
-            if (valentinaShouldWork && this.Valentina.Npc == null)
+            if (valentinaPresent && this.Valentina.Npc == null)
             {
                 this.Valentina.Spawn(farm, this.CreateHelperNpc("Valentina", farm, new Vector2(66, 15)));
             }
-            else if (!valentinaShouldWork && this.Valentina.Npc != null)
+            else if (!valentinaPresent && this.Valentina.Npc != null)
             {
-                bool onBreak = Game1.timeOfDay >= this.Config.ValentinaBreakStart
-                    && Game1.timeOfDay < this.Config.ValentinaBreakEnd;
-                this.Valentina.Despawn(onBreak ? "lunch break until 14:00" : "finished for today");
+                this.Valentina.Despawn("finished for today");
             }
-
-            if (this.Gustavo.Npc != null)
-                this.Gustavo.Update(Game1.currentGameTime);
             if (this.Valentina.Npc != null)
+            {
+                this.Valentina.SetOnBreak(this.IsOnBreak(
+                    this.Config.ValentinaBreakStart, this.Config.ValentinaBreakEnd));
                 this.Valentina.Update(Game1.currentGameTime);
+            }
         }
 
         private NPC CreateHelperNpc(string name, GameLocation location, Vector2 tile)
