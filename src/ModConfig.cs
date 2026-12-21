@@ -19,8 +19,15 @@ namespace HectorMods.FarmHelpers
         public int ValentinaBreakStart { get; set; } = 1200;
         public int ValentinaBreakEnd { get; set; } = 1400;
 
-        public bool WorkSunday { get; set; } = false;
-        public bool WorkFestivals { get; set; } = false;
+        // v0.6.0 (Héctor): helpers work EVERY day, Sundays and
+        // festival/special days included. These two legacy fields are
+        // kept only so old config.json files still load; they no
+        // longer gate anything (an old config with false must not
+        // silently give them Sundays/festivals off again).
+        public bool WorkSunday { get; set; } = true;
+        public bool WorkFestivals { get; set; } = true;
+        /// <summary>v0.6.0: extra pay on festival/special days, as a percentage of the normal per-task total (50 = +50%). Sundays are normal pay unless they are also a festival.</summary>
+        public int FestivalPayBonusPercent { get; set; } = 50;
         public int GustavoWateringPrice { get; set; } = 2;
         public int GustavoHarvestPrice { get; set; } = 5;
         public int ValentinaAnimalPrice { get; set; } = 10;
