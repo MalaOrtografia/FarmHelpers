@@ -7,6 +7,7 @@ using StardewValley;
 using StardewValley.Objects;
 using StardewValley.Locations;
 using StardewValley.TerrainFeatures;
+using HectorMods.FarmHelpers.Helpers;
 
 namespace HectorMods.FarmHelpers.Tasks
 {
@@ -37,10 +38,35 @@ namespace HectorMods.FarmHelpers.Tasks
     /// the path search, so he walks around crops whenever a reasonable path exists
     /// and only crosses them when a crop is otherwise unreachable (e.g. the middle
     /// of a solid block).
+    ///
+    /// v0.3.0 harvesting (Héctor: "Primero cosecha y luego riega"):
+    /// Gustavo harvests every reachable ripe crop first, one tile per
+    /// wait cycle, nearest by walking path with the same row continuity
+    /// as watering, and only waters dry crops when no ripe crop is
+    /// reachable. The harvest itself is the vanilla Crop.harvest, so
+    /// yield, quality, extra drops and regrow behaviour are exactly the
+    /// game's; the debris it spawns is captured into his carry list
+    /// instead of flying to the player. He deposits into the chest
+    /// holding his matecito when carrying 10+, after the harvest phase
+    /// before watering, and when no work is left; with no matecito
+    /// chest nothing is lost (carry, warn once a day, end-of-shift
+    /// safety net to chest/player/debris, like Valentina). Fences and
+    /// gates never trap him: he routes through them, opening gates and
+    /// closing them behind him (see GatePassage).
+    ///
+    /// Tools (Héctor: "Sumá la canasta de cosecha" + "cuando Gustavo
+    /// riega también era buena una regadera"): exactly one tool shows
+    /// per task. Harvesting/depositing he carries a woven basket
+    /// (empty rows 7-10, full of produce rows 11-14, chosen by carry
+    /// count); walking to water / watering he carries a green
+    /// watering can (rows 15-18, tilted with droplets rows 19-22
+    /// during the watering wait); break is mate + Stanley termolar
+    /// (rows 4-6); idle/no work shows no tool (rows 0-3).
     /// </summary>
     public class GustavoTask
     {
-        private enum State { Idle, Walking, WateringWait, Break }
+        private enum State { Idle, Walking, WateringWait, HarvestWait, DepositWait, Break }
+        private enum Goal { None, Harvest, Water, GoDeposit }
 
         private readonly IMonitor Monitor;
         private readonly ModConfig Config;
@@ -49,12 +75,16 @@ namespace HectorMods.FarmHelpers.Tasks
         private const int CropTileCost = 8;
 
         private readonly Queue<Point> path = new Queue<Point>();
-        private readonly HashSet<Point> skippedToday = new HashSet<Point>();
+        private readonly HashSet<Point> skippedWaterToday = new HashSet<Point>();
+        private readonly HashSet<Point> skippedHarvestToday = new HashSet<Point>();
+        private readonly List<Item> carry = new List<Item>();
 
         private State state = State.Idle;
+        private Goal goal = Goal.None;
+        private bool warnedNoChestToday;
         private Point targetCrop;
         private Point standTile;
-        private Point? lastWateredCrop;
+        private Point? lastWorkedCrop;
         private int lastRowDirectionX;
         private double waitTimer;
         private double rescanTimer;
@@ -74,10 +104,18 @@ namespace HectorMods.FarmHelpers.Tasks
         // 64x224: 4 walking rows + mate-drinking row + the same poses
         // with left/right foot raised for strolling steps), frames 16-27.
         private const int BreakFrameBase = 16;
+        // Tool rows in gustavo.png (64x736, 16x32 frames): basket empty
+        // 7-10, basket full 11-14, watering can 15-18, can tilted with
+        // droplets 19-22; each group is down/right/up/left like rows 0-3.
+        private const int BasketEmptyFrameBase = 28;
+        private const int BasketFullFrameBase = 44;
+        private const int WateringCanFrameBase = 60;
+        private const int WateringCanTiltedFrameBase = 76;
 
         public NPC Npc { get; private set; }
         public int WateredToday { get; private set; }
         public int HarvestedToday { get; private set; }
+        public int CarryingCount => this.carry.Sum(item => item.Stack);
         public bool IsWorking => this.Npc != null && this.state != State.Idle && this.state != State.Break;
         public bool OnBreak { get; private set; }
 
@@ -94,28 +132,70 @@ namespace HectorMods.FarmHelpers.Tasks
             farm.addCharacter(npc);
             this.OnBreak = false;
             this.state = State.Idle;
+            this.goal = Goal.None;
             this.rescanTimer = 0;
             this.path.Clear();
-            this.lastWateredCrop = null;
+            this.lastWorkedCrop = null;
             this.lastRowDirectionX = 0;
-            this.Monitor.Log($"Gustavo spawned at tile {this.Npc.Tile} with {this.ScanDryCrops(farm).Count} dry crops to water.", LogLevel.Info);
+            this.Monitor.Log($"Gustavo spawned at tile {this.Npc.Tile} with {this.ScanRipeCrops(farm).Count} ripe crops to harvest first and {this.ScanDryCrops(farm).Count} dry crops to water after{(this.carry.Count > 0 ? $", still carrying {this.CarryingCount} harvested items from before" : "")}.", LogLevel.Info);
         }
 
         public void Despawn()
         {
+            if (this.Npc != null)
+            {
+                GatePassage.CloseAll(this.Npc.currentLocation, this.Monitor);
+                this.Monitor.Log($"Gustavo leaving{(this.carry.Count > 0 ? $", carrying {this.CarryingCount} harvested items to deposit later" : "")}.", LogLevel.Info);
+            }
             this.Npc?.currentLocation?.characters.Remove(this.Npc);
             this.Npc = null;
             this.OnBreak = false;
             this.path.Clear();
             this.state = State.Idle;
+            this.goal = Goal.None;
+        }
+
+        /// <summary>
+        /// End of shift safety net: deposit everything still carried so
+        /// no harvest is ever lost (matecito chest, else player
+        /// inventory, else debris by the farmhouse door).
+        /// </summary>
+        public void EndOfShift(GameLocation farm)
+        {
+            if (this.carry.Count == 0)
+                return;
+            Chest chest = ChestFinder.Find(farm, ChestFinder.MatecitoId);
+            var remaining = new List<Item>();
+            foreach (Item item in this.carry)
+            {
+                Item leftover = chest?.addItem(item);
+                if (chest != null && leftover == null)
+                    this.Monitor.Log($"Gustavo deposited {item.Stack}x {item.DisplayName} in his matecito chest at end of shift.", LogLevel.Info);
+                else
+                    remaining.Add(leftover ?? item);
+            }
+            if (chest == null)
+                this.Monitor.Log($"Gustavo: no matecito chest found, giving {remaining.Sum(i => i.Stack)} harvested items to the player instead. Put his matecito in a chest so he can deposit there.", LogLevel.Warn);
+            foreach (Item item in remaining)
+            {
+                if (!Game1.player.addItemToInventoryBool(item))
+                {
+                    Game1.createItemDebris(item, new Vector2(64, 16) * Game1.tileSize, 2, farm);
+                    this.Monitor.Log($"Gustavo: player inventory full, dropped {item.Stack}x {item.DisplayName} by the farmhouse door.", LogLevel.Warn);
+                }
+            }
+            this.carry.Clear();
         }
 
         public void ResetDay()
         {
             this.WateredToday = 0;
             this.HarvestedToday = 0;
-            this.skippedToday.Clear();
-            this.lastWateredCrop = null;
+            this.skippedWaterToday.Clear();
+            this.skippedHarvestToday.Clear();
+            this.warnedNoChestToday = false;
+            // carry is deliberately NOT cleared: harvest is never lost.
+            this.lastWorkedCrop = null;
             this.lastRowDirectionX = 0;
         }
 
@@ -131,7 +211,7 @@ namespace HectorMods.FarmHelpers.Tasks
             foreach (var pair in farm.terrainFeatures.Pairs)
             {
                 var tile = new Point((int)pair.Key.X, (int)pair.Key.Y);
-                if (this.skippedToday.Contains(tile))
+                if (this.skippedWaterToday.Contains(tile))
                     continue;
                 if (pair.Value is HoeDirt dirt
                     && dirt.crop != null
@@ -144,27 +224,66 @@ namespace HectorMods.FarmHelpers.Tasks
             return tiles;
         }
 
+        private List<Point> ScanRipeCrops(GameLocation farm)
+        {
+            var tiles = new List<Point>();
+            foreach (var pair in farm.terrainFeatures.Pairs)
+            {
+                var tile = new Point((int)pair.Key.X, (int)pair.Key.Y);
+                if (this.skippedHarvestToday.Contains(tile))
+                    continue;
+                if (pair.Value is HoeDirt dirt && IsRipeDirt(dirt))
+                    tiles.Add(tile);
+            }
+            return tiles;
+        }
+
+        /// <summary>
+        /// Vanilla harvestable test (same condition the game and the
+        /// Junimo harvesters use): final growth phase reached, and for
+        /// regrowing crops the regrow countdown finished. Forage crops
+        /// (wild seeds) are left alone; giant crops are resource clumps,
+        /// not HoeDirt, so they never appear here.
+        /// </summary>
+        private static bool IsRipeDirt(HoeDirt dirt)
+        {
+            Crop crop = dirt.crop;
+            return crop != null
+                && !crop.dead.Value
+                && !crop.foragingCrop.Value
+                && crop.currentPhase.Value >= crop.phaseDays.Count - 1
+                && (!crop.fullyGrown.Value || crop.dayOfCurrentPhase.Value <= 0);
+        }
+
+        private bool IsRipeCrop(GameLocation farm, Point tile)
+        {
+            var key = new Vector2(tile.X, tile.Y);
+            return farm.terrainFeatures.TryGetValue(key, out TerrainFeature feature)
+                && feature is HoeDirt dirt
+                && IsRipeDirt(dirt);
+        }
+
         /// <summary>
         /// Pick the next crop dynamically: nearest to Gustavo's CURRENT position by
         /// walking-path cost, re-evaluated after every watering. A small bonus for
         /// the row he just watered (and for continuing in the same direction along
         /// it) keeps him working contiguous rows instead of zig-zagging.
-        /// Returns false when no dry crop is reachable right now.
+        /// Returns false when no crop in the list is reachable right now.
         /// </summary>
-        private bool TryChooseNextCrop(GameLocation farm, List<Point> dryCrops)
+        private bool TryChooseNextCrop(GameLocation farm, List<Point> crops, Goal goal)
         {
             Point origin = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
             var distances = new Dictionary<Point, int>();
             var parents = new Dictionary<Point, Point>();
             this.RunDijkstra(farm, origin, distances, parents);
 
-            int referenceRow = this.lastWateredCrop?.Y ?? origin.Y;
+            int referenceRow = this.lastWorkedCrop?.Y ?? origin.Y;
             bool found = false;
             double bestScore = double.MaxValue;
             Point bestCrop = default;
             Point bestStand = default;
 
-            foreach (Point crop in dryCrops)
+            foreach (Point crop in crops)
             {
                 // Stand next to the crop if possible; standing on the crop itself
                 // is a last resort (extra penalty), for solid blocks with no gaps.
@@ -185,12 +304,14 @@ namespace HectorMods.FarmHelpers.Tasks
                     double score = cost;
                     if (i == stands.Length - 1)
                         score += 4.0; // prefer not to stand on the crop itself
+                    if (GatePassage.IsFence(farm, stand, out _))
+                        score += 2.0; // prefer not to stand in a fence/gate
                     if (crop.Y == referenceRow)
                     {
                         score -= 0.35; // finish the row he is working
-                        if (this.lastWateredCrop != null && this.lastRowDirectionX != 0)
+                        if (this.lastWorkedCrop != null && this.lastRowDirectionX != 0)
                         {
-                            int direction = Math.Sign(crop.X - this.lastWateredCrop.Value.X);
+                            int direction = Math.Sign(crop.X - this.lastWorkedCrop.Value.X);
                             if (direction == this.lastRowDirectionX)
                                 score -= 0.15; // keep going the same way along the row
                             else if (direction != 0)
@@ -213,13 +334,14 @@ namespace HectorMods.FarmHelpers.Tasks
 
             this.targetCrop = bestCrop;
             this.standTile = bestStand;
+            this.goal = goal;
             this.path.Clear();
             foreach (Point step in this.ReconstructPath(parents, origin, bestStand))
                 this.path.Enqueue(step);
             this.targetTimer = 0;
             this.targetTimeout = 10.0 + this.path.Count / Math.Max(0.5, this.Config.WalkTilesPerSecond) * 2.5;
             this.state = State.Walking;
-            this.Monitor.Log($"Gustavo heading to crop {bestCrop} (stand {bestStand}, path {this.path.Count} tiles, {dryCrops.Count - 1} dry crops after this one).", LogLevel.Debug);
+            this.Monitor.Log($"Gustavo heading to {(goal == Goal.Harvest ? "harvest" : "water")} crop {bestCrop} (stand {bestStand}, path {this.path.Count} tiles, {crops.Count - 1} more after this one).", LogLevel.Debug);
             return true;
         }
 
@@ -273,6 +395,12 @@ namespace HectorMods.FarmHelpers.Tasks
         /// <summary>Walking cost of entering a tile, or -1 if impassable.</summary>
         private int TileStepCost(GameLocation farm, Point tile)
         {
+            // Fences/gates are never solid for Gustavo (v0.3.0): he
+            // prefers gates/openings but crosses the fence line when
+            // that is the way, so he can never get stuck in one.
+            int fenceCost = GatePassage.StepCost(farm, tile);
+            if (fenceCost >= 0)
+                return fenceCost;
             if (this.IsSolidTile(farm, tile))
                 return -1;
             return this.HasPlantedCrop(farm, tile) ? CropTileCost : 1;
@@ -305,8 +433,8 @@ namespace HectorMods.FarmHelpers.Tasks
                         solid.Add(new Point(x, y));
             foreach (var obj in location.objects.Values)
             {
-                if (obj is Fence fence && fence.isGate.Value && fence.gatePosition.Value != 0)
-                    continue; // open gate: walk through
+                if (obj is Fence)
+                    continue; // fences/gates: Gustavo crosses them (GatePassage)
                 if (obj.isPassable())
                     continue;
                 AddBoxTiles(solid, obj.boundingBox.Value);
@@ -376,8 +504,8 @@ namespace HectorMods.FarmHelpers.Tasks
             if (this.IsSolidTile(location, tile) || this.HasPlantedCrop(location, tile))
                 return true;
             var key = new Vector2(tile.X, tile.Y);
-            if (location.objects.TryGetValue(key, out var ignored))
-                return true;
+            if (location.objects.TryGetValue(key, out var obj) && !(obj is Fence))
+                return true; // ground objects block the stroll, fences/gates do not
             if (location.terrainFeatures.TryGetValue(key, out TerrainFeature feature)
                 && feature is Grass)
                 return true;
@@ -413,6 +541,8 @@ namespace HectorMods.FarmHelpers.Tasks
             if (dt <= 0)
                 return;
 
+            GatePassage.Maintain(farm, this.Monitor);
+
             switch (this.state)
             {
                 case State.Idle:
@@ -423,6 +553,12 @@ namespace HectorMods.FarmHelpers.Tasks
                     break;
                 case State.WateringWait:
                     this.UpdateWateringWait(farm, dt);
+                    break;
+                case State.HarvestWait:
+                    this.UpdateHarvestWait(farm, dt);
+                    break;
+                case State.DepositWait:
+                    this.UpdateDepositWait(farm, dt);
                     break;
                 case State.Break:
                     this.UpdateBreak(dt);
@@ -448,6 +584,7 @@ namespace HectorMods.FarmHelpers.Tasks
             if (onBreak)
             {
                 this.path.Clear();
+                this.goal = Goal.None; // carried harvest and counters stay untouched
                 this.breakAnchor = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
                 this.strollWaitTimer = this.IsStrollBlocked(Game1.getFarm(), this.breakAnchor) ? 0 : 2.5; // exit crops first, else first sip standing
                 this.strideTimer = 0;
@@ -462,6 +599,7 @@ namespace HectorMods.FarmHelpers.Tasks
             {
                 this.path.Clear();
                 this.state = State.Idle;
+                this.goal = Goal.None;
                 this.rescanTimer = 0;
                 if (this.Npc.Sprite != null)
                     this.Npc.Sprite.CurrentFrame = this.SpriteRow() * 4;
@@ -548,6 +686,7 @@ namespace HectorMods.FarmHelpers.Tasks
             }
 
             Point nextTile = this.path.Peek();
+            GatePassage.EnsureOpen(farm, nextTile, this.Monitor);
             if (this.TileStepCost(farm, nextTile) < 0
                 || (!this.breakEscaping && this.IsStrollBlocked(farm, nextTile)))
             {
@@ -643,6 +782,9 @@ namespace HectorMods.FarmHelpers.Tasks
 
         private void UpdateIdle(GameLocation farm, double dt)
         {
+            // No task, no tool: back to the plain walking rows.
+            if (this.Npc.Sprite != null && this.Npc.Sprite.CurrentFrame >= BasketEmptyFrameBase)
+                this.Npc.Sprite.CurrentFrame = this.SpriteRow() * 4;
             // After a scan that found nothing (or nothing reachable), wait before
             // scanning again instead of running the path search every tick.
             if (this.rescanTimer > 0)
@@ -651,45 +793,123 @@ namespace HectorMods.FarmHelpers.Tasks
                 return;
             }
 
-            // Re-scan and choose the nearest dry crop from where he stands NOW.
-            // This runs after every watering, so the route adapts as he works
-            // instead of following an order fixed at spawn. Crops planted or
-            // dried later in the shift are picked up by the periodic re-scan.
+            Chest chest = ChestFinder.Find(farm, ChestFinder.MatecitoId);
+
+            // Full hands: deposit before anything else.
+            if (this.carry.Count > 0 && chest != null && this.CarryingCount >= 10
+                && this.TryWalkToChest(farm, chest))
+                return;
+
+            // FIRST harvest (Héctor: "Primero cosecha y luego riega"):
+            // every reachable ripe crop, nearest from where he stands
+            // NOW, re-scanned after each harvest so newly ripe crops
+            // always regain priority over watering.
+            List<Point> ripeCrops = this.ScanRipeCrops(farm);
+            if (ripeCrops.Count > 0 && this.TryChooseNextCrop(farm, ripeCrops, Goal.Harvest))
+                return;
+            if (ripeCrops.Count > 0)
+                this.Monitor.Log($"Gustavo: {ripeCrops.Count} ripe crops but none reachable right now, watering meanwhile.", LogLevel.Warn);
+
+            // Harvest phase done: drop the load at the matecito chest
+            // before starting to water.
+            if (this.carry.Count > 0 && chest != null && this.TryWalkToChest(farm, chest))
+                return;
+
+            // THEN water the dry crops, same dynamic nearest route.
             List<Point> dryCrops = this.ScanDryCrops(farm);
-            if (dryCrops.Count == 0)
+            if (dryCrops.Count > 0)
             {
+                if (this.TryChooseNextCrop(farm, dryCrops, Goal.Water))
+                    return;
+                // Dry crops exist but none is reachable. Wait and
+                // re-scan rather than blacklisting them all.
                 this.rescanTimer = 5.0;
+                this.Monitor.Log($"Gustavo: {dryCrops.Count} dry crops but none reachable right now, waiting.", LogLevel.Warn);
                 return;
             }
 
-            if (!this.TryChooseNextCrop(farm, dryCrops))
+            // No work left: deposit whatever he still carries.
+            if (this.carry.Count > 0 && chest != null && this.TryWalkToChest(farm, chest))
+                return;
+            if (this.carry.Count > 0 && chest == null && !this.warnedNoChestToday)
             {
-                // Dry crops exist but none is reachable (fenced off, etc.).
-                // Wait and re-scan rather than blacklisting them all: the player
-                // may open a gate or clear the way.
-                this.rescanTimer = 5.0;
-                this.Monitor.Log($"Gustavo: {dryCrops.Count} dry crops but none reachable right now, waiting.", LogLevel.Warn);
+                this.warnedNoChestToday = true;
+                this.Monitor.Log($"Gustavo: carrying {this.CarryingCount} harvested items but no matecito chest exists. Put his matecito in a chest and he will deposit there; nothing will be lost meanwhile.", LogLevel.Warn);
             }
+            this.rescanTimer = 5.0;
+        }
+
+        /// <summary>Walk to a tile next to the matecito chest to deposit.</summary>
+        private bool TryWalkToChest(GameLocation farm, Chest chest)
+        {
+            Point chestTile = new Point((int)chest.TileLocation.X, (int)chest.TileLocation.Y);
+            Point origin = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
+            var distances = new Dictionary<Point, int>();
+            var parents = new Dictionary<Point, Point>();
+            this.RunDijkstra(farm, origin, distances, parents);
+
+            bool found = false;
+            int bestCost = int.MaxValue;
+            Point bestStand = default;
+            foreach (Point stand in new[]
+            {
+                new Point(chestTile.X, chestTile.Y + 1),
+                new Point(chestTile.X, chestTile.Y - 1),
+                new Point(chestTile.X - 1, chestTile.Y),
+                new Point(chestTile.X + 1, chestTile.Y),
+            })
+            {
+                if (distances.TryGetValue(stand, out int cost) && cost < bestCost)
+                {
+                    bestCost = cost;
+                    bestStand = stand;
+                    found = true;
+                }
+            }
+            if (!found)
+                return false;
+
+            this.standTile = bestStand;
+            this.goal = Goal.GoDeposit;
+            this.path.Clear();
+            foreach (Point step in this.ReconstructPath(parents, origin, bestStand))
+                this.path.Enqueue(step);
+            this.targetTimer = 0;
+            this.targetTimeout = 10.0 + this.path.Count / Math.Max(0.5, this.Config.WalkTilesPerSecond) * 2.5;
+            this.state = State.Walking;
+            this.Monitor.Log($"Gustavo heading to his matecito chest at {chestTile} carrying {this.CarryingCount} items (path {this.path.Count} tiles).", LogLevel.Debug);
+            return true;
         }
 
         private void UpdateWalking(GameLocation farm, double dt)
         {
-            if (!this.IsDryCrop(farm, this.targetCrop))
+            bool targetStillValid =
+                this.goal == Goal.Harvest ? this.IsRipeCrop(farm, this.targetCrop)
+                : this.goal == Goal.Water ? this.IsDryCrop(farm, this.targetCrop)
+                : this.goal == Goal.GoDeposit
+                    && ChestFinder.Find(farm, ChestFinder.MatecitoId) != null;
+            if (!targetStillValid)
             {
                 this.path.Clear();
                 this.state = State.Idle;
+                this.goal = Goal.None;
                 return;
             }
 
-            // Timeout: if he cannot reach it (fence, building, blocked), skip it
-            // instead of getting stuck or watering from a distance.
+            // Timeout: if he cannot reach it (building, blocked), skip it
+            // instead of getting stuck or working from a distance.
             this.targetTimer += dt;
             if (this.targetTimer > this.targetTimeout)
             {
-                this.Monitor.Log($"Gustavo: could not reach crop {this.targetCrop} in {this.targetTimeout:0}s, skipping it today.", LogLevel.Warn);
-                this.skippedToday.Add(this.targetCrop);
+                this.Monitor.Log($"Gustavo: could not reach {(this.goal == Goal.GoDeposit ? "his matecito chest" : $"crop {this.targetCrop}")} in {this.targetTimeout:0}s, skipping it today.", LogLevel.Warn);
+                if (this.goal == Goal.Harvest)
+                    this.skippedHarvestToday.Add(this.targetCrop);
+                else if (this.goal == Goal.Water)
+                    this.skippedWaterToday.Add(this.targetCrop);
                 this.path.Clear();
                 this.state = State.Idle;
+                this.goal = Goal.None;
+                this.rescanTimer = 2.0;
                 return;
             }
 
@@ -706,24 +926,39 @@ namespace HectorMods.FarmHelpers.Tasks
 
             if (this.path.Count == 0)
             {
-                // Arrived next to the crop: wait the full per-tile time BEFORE watering.
-                this.FaceToward(this.targetCrop);
+                // Arrived: wait the full per-tile time BEFORE doing the task.
+                if (this.goal != Goal.GoDeposit)
+                    this.FaceToward(this.targetCrop);
+                else if (this.Npc.Sprite != null)
+                    this.Npc.Sprite.CurrentFrame = this.BasketFrameBase() + this.SpriteRow() * 4;
                 this.waitTimer = Math.Max(0.2, this.Config.SecondsPerTile);
-                this.state = State.WateringWait;
+                this.state = this.goal == Goal.Harvest ? State.HarvestWait
+                    : this.goal == Goal.GoDeposit ? State.DepositWait
+                    : State.WateringWait;
                 return;
             }
 
             Point nextTile = this.path.Peek();
+            GatePassage.EnsureOpen(farm, nextTile, this.Monitor);
             if (this.TileStepCost(farm, nextTile) < 0)
             {
-                // The way got blocked after the path was computed (object placed,
-                // gate closed): recompute once from here, or give up on this crop.
-                this.Monitor.Log($"Gustavo: path to crop {this.targetCrop} blocked at {nextTile}, recomputing route.", LogLevel.Debug);
-                if (!this.TryChooseNextCrop(farm, new List<Point> { this.targetCrop }))
+                // The way got blocked after the path was computed (object
+                // placed): recompute once from here, or give up for today.
+                this.Monitor.Log($"Gustavo: path blocked at {nextTile}, recomputing route.", LogLevel.Debug);
+                bool repathed = this.goal == Goal.GoDeposit
+                    ? ChestFinder.Find(farm, ChestFinder.MatecitoId) is Chest chest
+                        && this.TryWalkToChest(farm, chest)
+                    : this.TryChooseNextCrop(farm, new List<Point> { this.targetCrop }, this.goal);
+                if (!repathed)
                 {
-                    this.Monitor.Log($"Gustavo: crop {this.targetCrop} no longer reachable, skipping it today.", LogLevel.Warn);
-                    this.skippedToday.Add(this.targetCrop);
+                    this.Monitor.Log($"Gustavo: {(this.goal == Goal.GoDeposit ? "matecito chest" : $"crop {this.targetCrop}")} no longer reachable, skipping it today.", LogLevel.Warn);
+                    if (this.goal == Goal.Harvest)
+                        this.skippedHarvestToday.Add(this.targetCrop);
+                    else if (this.goal == Goal.Water)
+                        this.skippedWaterToday.Add(this.targetCrop);
                     this.state = State.Idle;
+                    this.goal = Goal.None;
+                    this.rescanTimer = 2.0;
                 }
                 return;
             }
@@ -744,6 +979,11 @@ namespace HectorMods.FarmHelpers.Tasks
 
         private void UpdateWateringWait(GameLocation farm, double dt)
         {
+            // Tilted can, droplets falling (4-frame cycle).
+            this.walkAnimTimer += dt;
+            if (this.Npc.Sprite != null)
+                this.Npc.Sprite.CurrentFrame = WateringCanTiltedFrameBase + this.SpriteRow() * 4
+                    + (int)(this.walkAnimTimer * 6) % 4;
             this.waitTimer -= dt;
             if (this.waitTimer > 0)
                 return;
@@ -758,13 +998,13 @@ namespace HectorMods.FarmHelpers.Tasks
                 {
                     dirt.state.Value = HoeDirt.watered;
                     this.WateredToday++;
-                    if (this.lastWateredCrop != null && this.lastWateredCrop.Value.Y == this.targetCrop.Y)
+                    if (this.lastWorkedCrop != null && this.lastWorkedCrop.Value.Y == this.targetCrop.Y)
                     {
-                        int direction = Math.Sign(this.targetCrop.X - this.lastWateredCrop.Value.X);
+                        int direction = Math.Sign(this.targetCrop.X - this.lastWorkedCrop.Value.X);
                         if (direction != 0)
                             this.lastRowDirectionX = direction;
                     }
-                    this.lastWateredCrop = this.targetCrop;
+                    this.lastWorkedCrop = this.targetCrop;
                     if (Game1.currentLocation == farm)
                         farm.playSound("wateringCan");
                     this.Monitor.Log($"Gustavo watered crop {this.targetCrop} ({this.WateredToday} today, {this.ScanDryCrops(farm).Count} dry crops left).", LogLevel.Info);
@@ -778,7 +1018,108 @@ namespace HectorMods.FarmHelpers.Tasks
             // Exactly one crop per wait cycle; the next target is chosen only now,
             // from his current position (dynamic nearest-neighbor).
             this.state = State.Idle;
+            this.goal = Goal.None;
             this.rescanTimer = 0;
+        }
+
+        private void UpdateHarvestWait(GameLocation farm, double dt)
+        {
+            this.AnimateBasketWait(dt);
+            this.waitTimer -= dt;
+            if (this.waitTimer > 0)
+                return;
+
+            this.state = State.Idle;
+            this.goal = Goal.None;
+            this.rescanTimer = 0;
+
+            // Only ever harvest from right next to the crop (max 1 tile away).
+            float tileDistance = Vector2.Distance(this.Npc.Tile, new Vector2(this.targetCrop.X, this.targetCrop.Y));
+            var key = new Vector2(this.targetCrop.X, this.targetCrop.Y);
+            if (tileDistance > 1.5f
+                || !farm.terrainFeatures.TryGetValue(key, out TerrainFeature feature)
+                || !(feature is HoeDirt dirt)
+                || !IsRipeDirt(dirt))
+            {
+                this.Monitor.Log($"Gustavo: crop {this.targetCrop} no longer ripe or out of reach, not harvesting.", LogLevel.Debug);
+                return;
+            }
+
+            // Vanilla harvest: exact yield/quality/extra drops/regrow.
+            // It spawns the produce as debris; capture every new debris
+            // item into his carry list so nothing flies to the player
+            // or gets lost. Scythe crops (wheat, kale, fiber...) and
+            // flowers go through the same call, like Junimo harvesters.
+            var debrisBefore = new HashSet<Debris>(farm.debris);
+            bool harvested = dirt.crop.harvest(this.targetCrop.X, this.targetCrop.Y, dirt);
+            var captured = new List<Item>();
+            foreach (Debris debris in farm.debris.ToList())
+            {
+                if (debrisBefore.Contains(debris) || debris.item == null)
+                    continue;
+                captured.Add(debris.item);
+                farm.debris.Remove(debris);
+            }
+
+            if (!harvested || captured.Count == 0)
+            {
+                // Nothing yielded: blacklist the tile for today, no charge.
+                this.skippedHarvestToday.Add(this.targetCrop);
+                this.Monitor.Log($"Gustavo: harvest at {this.targetCrop} yielded nothing (harvested={harvested}), skipping that tile today, no charge.", LogLevel.Warn);
+                return;
+            }
+
+            this.carry.AddRange(captured);
+            this.HarvestedToday++;
+            if (this.lastWorkedCrop != null && this.lastWorkedCrop.Value.Y == this.targetCrop.Y)
+            {
+                int direction = Math.Sign(this.targetCrop.X - this.lastWorkedCrop.Value.X);
+                if (direction != 0)
+                    this.lastRowDirectionX = direction;
+            }
+            this.lastWorkedCrop = this.targetCrop;
+            this.Monitor.Log($"Gustavo harvested crop {this.targetCrop}: {string.Join(", ", captured.Select(i => $"{i.Stack}x {i.DisplayName}"))} ({this.HarvestedToday} tiles today, carrying {this.CarryingCount}, {this.ScanRipeCrops(farm).Count} ripe crops left).", LogLevel.Info);
+            // Exactly one crop tile per wait cycle; next target (ripe
+            // first, then dry) is chosen only now, from here.
+        }
+
+        private void UpdateDepositWait(GameLocation farm, double dt)
+        {
+            this.AnimateBasketWait(dt);
+            this.waitTimer -= dt;
+            if (this.waitTimer > 0)
+                return;
+            this.goal = Goal.None;
+            this.state = State.Idle;
+            this.rescanTimer = 0;
+
+            Chest chest = ChestFinder.Find(farm, ChestFinder.MatecitoId);
+            if (chest == null)
+            {
+                this.Monitor.Log("Gustavo: matecito chest disappeared before depositing, keeping the harvest.", LogLevel.Warn);
+                return;
+            }
+            var remaining = new List<Item>();
+            int deposited = 0;
+            foreach (Item item in this.carry)
+            {
+                Item leftover = chest.addItem(item);
+                if (leftover == null)
+                {
+                    deposited += item.Stack;
+                    this.Monitor.Log($"Gustavo deposited {item.Stack}x {item.DisplayName} in his matecito chest.", LogLevel.Info);
+                }
+                else
+                {
+                    remaining.Add(leftover);
+                }
+            }
+            this.carry.Clear();
+            this.carry.AddRange(remaining);
+            if (remaining.Count > 0)
+                this.Monitor.Log($"Gustavo: matecito chest is full, still carrying {this.CarryingCount} items.", LogLevel.Warn);
+            else if (deposited > 0 && Game1.currentLocation == farm)
+                farm.playSound("coin");
         }
 
         private bool IsDryCrop(GameLocation farm, Point tile)
@@ -811,7 +1152,52 @@ namespace HectorMods.FarmHelpers.Tasks
             if (delta.LengthSquared() > 0.01f)
                 this.FaceDirection(delta);
             if (this.Npc.Sprite != null)
-                this.Npc.Sprite.CurrentFrame = this.SpriteRow() * 4;
+                this.Npc.Sprite.CurrentFrame = this.WaitFrameBase() + this.SpriteRow() * 4;
+        }
+
+        /// <summary>Basket rows: empty hands, empty basket; carrying, full.</summary>
+        private int BasketFrameBase()
+        {
+            return this.carry.Count > 0 ? BasketFullFrameBase : BasketEmptyFrameBase;
+        }
+
+        /// <summary>Frame base while walking: basket, can, or no tool.</summary>
+        private int WalkFrameBase()
+        {
+            switch (this.goal)
+            {
+                case Goal.Harvest:
+                case Goal.GoDeposit:
+                    return this.BasketFrameBase();
+                case Goal.Water:
+                    return WateringCanFrameBase;
+                default:
+                    return 0;
+            }
+        }
+
+        /// <summary>Frame base standing at the crop: basket, or tilted can.</summary>
+        private int WaitFrameBase()
+        {
+            switch (this.goal)
+            {
+                case Goal.Harvest:
+                case Goal.GoDeposit:
+                    return this.BasketFrameBase();
+                case Goal.Water:
+                    return WateringCanTiltedFrameBase;
+                default:
+                    return 0;
+            }
+        }
+
+        /// <summary>Gentle basket bob while harvesting/depositing.</summary>
+        private void AnimateBasketWait(double dt)
+        {
+            this.walkAnimTimer += dt;
+            if (this.Npc.Sprite != null)
+                this.Npc.Sprite.CurrentFrame = this.BasketFrameBase() + this.SpriteRow() * 4
+                    + (int)(this.walkAnimTimer * 3) % 2 * 2;
         }
 
         // Sprite sheet rows are down/right/up/left, while facing values are up/right/down/left.
@@ -832,7 +1218,7 @@ namespace HectorMods.FarmHelpers.Tasks
                 return;
             this.walkAnimTimer += dt;
             int frame = (int)(this.walkAnimTimer * 6) % 4;
-            this.Npc.Sprite.CurrentFrame = this.SpriteRow() * 4 + frame;
+            this.Npc.Sprite.CurrentFrame = this.WalkFrameBase() + this.SpriteRow() * 4 + frame;
         }
     }
 }

@@ -29,13 +29,19 @@ namespace HectorMods.FarmHelpers.Tasks
     ///
     /// v0.2.1 break pose: at 12:00 Valentina no longer disappears. She
     /// faces the camera and talks on her phone (sprite row 4, frames
-    /// 16-19: phone at her ear, speech bubble dots, mouth
+    /// 16-19: phone at her ear (no speech bubble since v0.2.3), mouth
     /// opening/closing, free hand gesturing) while strolling slowly
     /// around the farm (rows 5-6 are the same poses with one foot
     /// raised, alternated for steps), never through crops. If the
     /// break catches her inside a coop/barn she walks out first (or
     /// strolls inside if the way out is blocked). At 14:00 she resumes
     /// collecting from wherever she ended up.
+    ///
+    /// v0.3.0 fences/gates: Valentina routes THROUGH fences and gates
+    /// in work and in the lunch stroll and can never get stuck in one
+    /// (Héctor saw her trapped in a fence). Gates open as she passes
+    /// and close behind her; plain fences cost more in pathfinding so
+    /// she prefers gates/openings (see GatePassage).
     ///
     /// No taco chest: products are NEVER lost. She keeps carrying them (and
     /// warns once a day in the log); if a chest appears she deposits there.
@@ -130,6 +136,8 @@ namespace HectorMods.FarmHelpers.Tasks
 
         public void Despawn(string reason)
         {
+            if (this.Npc != null)
+                GatePassage.CloseAll(this.Npc.currentLocation, this.Monitor);
             if (this.Npc != null)
                 this.Monitor.Log($"Valentina leaving ({reason}){(this.carry.Count > 0 ? $", carrying {this.CarryingCount} products to deposit later" : "")}.", LogLevel.Info);
             this.Npc?.currentLocation?.characters.Remove(this.Npc);
@@ -251,6 +259,8 @@ namespace HectorMods.FarmHelpers.Tasks
             if (dt <= 0)
                 return;
 
+            GatePassage.Maintain(location, this.Monitor);
+
             switch (this.state)
             {
                 case State.Idle:
@@ -340,7 +350,7 @@ namespace HectorMods.FarmHelpers.Tasks
             bool strolling = location != null && this.UpdateStroll(location, dt);
 
             // Talking cycle: 4 frames at ~0.45s each (mouth opens and
-            // closes, speech-bubble dots grow, free hand gestures).
+            // closes, free hand gestures; no speech bubble since v0.2.3).
             // While strolling, the same poses alternate with the
             // foot-raised rows so her legs step as she walks.
             this.breakTimer += dt;
@@ -426,6 +436,7 @@ namespace HectorMods.FarmHelpers.Tasks
             }
 
             Point nextTile = this.path.Peek();
+            GatePassage.EnsureOpen(location, nextTile, this.Monitor);
             if (this.TileStepCost(location, nextTile) < 0
                 || (!this.breakExiting && !this.breakEscaping && this.IsStrollBlocked(location, nextTile)))
             {
@@ -810,6 +821,7 @@ namespace HectorMods.FarmHelpers.Tasks
             }
 
             Point nextTile = this.path.Peek();
+            GatePassage.EnsureOpen(location, nextTile, this.Monitor);
             if (this.TileStepCost(location, nextTile) < 0)
             {
                 // Blocked after the path was computed: recompute once from here.
@@ -1030,9 +1042,10 @@ namespace HectorMods.FarmHelpers.Tasks
                     var next = new Point(current.X + direction.X, current.Y + direction.Y);
                     if (width > 0 && (next.X < 0 || next.Y < 0 || next.X >= width || next.Y >= height))
                         continue;
-                    if (this.TileStepCost(location, next) < 0)
+                    int stepCost = this.TileStepCost(location, next);
+                    if (stepCost < 0)
                         continue;
-                    int newCost = currentCost + 1;
+                    int newCost = currentCost + stepCost;
                     if (!distances.TryGetValue(next, out int known) || newCost < known)
                     {
                         distances[next] = newCost;
@@ -1060,6 +1073,12 @@ namespace HectorMods.FarmHelpers.Tasks
 
         private int TileStepCost(GameLocation location, Point tile)
         {
+            // Fences/gates are never solid for Valentina (v0.3.0): she
+            // prefers gates/openings but crosses the fence line when
+            // that is the way, so she can never get stuck in one.
+            int fenceCost = GatePassage.StepCost(location, tile);
+            if (fenceCost >= 0)
+                return fenceCost;
             return this.IsSolidTile(location, tile) ? -1 : 1;
         }
         // ---------- collision (v0.2.2) ----------
@@ -1090,8 +1109,8 @@ namespace HectorMods.FarmHelpers.Tasks
                         solid.Add(new Point(x, y));
             foreach (var obj in location.objects.Values)
             {
-                if (obj is Fence fence && fence.isGate.Value && fence.gatePosition.Value != 0)
-                    continue; // open gate: walk through
+                if (obj is Fence)
+                    continue; // fences/gates: Valentina crosses them (GatePassage)
                 if (obj.isPassable())
                     continue;
                 AddBoxTiles(solid, obj.boundingBox.Value);
@@ -1161,8 +1180,8 @@ namespace HectorMods.FarmHelpers.Tasks
             if (this.IsSolidTile(location, tile) || this.HasPlantedCrop(location, tile))
                 return true;
             var key = new Vector2(tile.X, tile.Y);
-            if (location.objects.TryGetValue(key, out var ignored))
-                return true;
+            if (location.objects.TryGetValue(key, out var obj) && !(obj is Fence))
+                return true; // ground objects block the stroll, fences/gates do not
             if (location.terrainFeatures.TryGetValue(key, out TerrainFeature feature)
                 && feature is Grass)
                 return true;
