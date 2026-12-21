@@ -81,6 +81,9 @@ namespace HectorMods.FarmHelpers.Tasks
         private readonly Queue<Point> path = new Queue<Point>();
         private readonly HashSet<Point> skippedWaterToday = new HashSet<Point>();
         private readonly HashSet<Point> skippedHarvestToday = new HashSet<Point>();
+        // v0.3.3 belt-and-braces: a tile harvested today is never
+        // harvested again today, even if the crop somehow stays ripe.
+        private readonly HashSet<Point> harvestedTodayTiles = new HashSet<Point>();
         private readonly List<Item> carry = new List<Item>();
 
         private State state = State.Idle;
@@ -302,6 +305,7 @@ namespace HectorMods.FarmHelpers.Tasks
             this.HarvestedToday = 0;
             this.skippedWaterToday.Clear();
             this.skippedHarvestToday.Clear();
+            this.harvestedTodayTiles.Clear();
             this.warnedNoChestToday = false;
             this.warnedChestFullToday = false;
             this.depositCooldown = 0;
@@ -341,7 +345,8 @@ namespace HectorMods.FarmHelpers.Tasks
             foreach (var pair in farm.terrainFeatures.Pairs)
             {
                 var tile = new Point((int)pair.Key.X, (int)pair.Key.Y);
-                if (this.skippedHarvestToday.Contains(tile))
+                if (this.skippedHarvestToday.Contains(tile)
+                    || this.harvestedTodayTiles.Contains(tile))
                     continue;
                 if (pair.Value is HoeDirt dirt && IsRipeDirt(dirt))
                     tiles.Add(tile);
@@ -367,6 +372,8 @@ namespace HectorMods.FarmHelpers.Tasks
 
         private bool IsRipeCrop(GameLocation farm, Point tile)
         {
+            if (this.harvestedTodayTiles.Contains(tile))
+                return false;
             var key = new Vector2(tile.X, tile.Y);
             return farm.terrainFeatures.TryGetValue(key, out TerrainFeature feature)
                 && feature is HoeDirt dirt
@@ -1206,6 +1213,19 @@ namespace HectorMods.FarmHelpers.Tasks
                 + $"dayOfCurrentPhase={dirt.crop.dayOfCurrentPhase.Value}";
             var inventoryBefore = SnapshotPlayerInventory();
             var debrisBefore = new HashSet<Debris>(farm.debris);
+            // v0.3.3: snapshot crop state + HUD messages too. Log
+            // evidence: tile {72,30} yielded 1x Chirivia quality 2
+            // nineteen times -- Crop.harvest gave the yield but did
+            // NOT remove/advance the crop on Hector's setup, so it
+            // stayed ripe forever. After capturing, if the same crop
+            // is still there still ripe and unchanged, we advance it
+            // ourselves (remove non-regrow, reset regrow countdown).
+            Crop cropBefore = dirt.crop;
+            int phaseBefore = cropBefore.currentPhase.Value;
+            bool fullyGrownBefore = cropBefore.fullyGrown.Value;
+            int dayOfPhaseBefore = cropBefore.dayOfCurrentPhase.Value;
+            var hudBefore = new List<HUDMessage>();
+            try { hudBefore.AddRange(Game1.hudMessages); } catch { }
             bool harvested = dirt.crop.harvest(this.targetCrop.X, this.targetCrop.Y, dirt);
             var captured = new List<Item>();
             captured.AddRange(this.CaptureInventoryGains(inventoryBefore));
@@ -1226,6 +1246,14 @@ namespace HectorMods.FarmHelpers.Tasks
                 return;
             }
 
+            // v0.3.3: make sure the crop actually advances, blacklist
+            // the tile for today, and silence the player pickup HUD
+            // for yield Gustavo captured (it only passed through the
+            // player's inventory for an instant).
+            this.AdvanceCropAfterHarvest(dirt, cropBefore, phaseBefore,
+                fullyGrownBefore, dayOfPhaseBefore);
+            this.harvestedTodayTiles.Add(this.targetCrop);
+            this.SuppressCapturedPickupHud(hudBefore, captured);
             this.carry.AddRange(captured);
             this.HarvestedToday++;
             if (this.lastWorkedCrop != null && this.lastWorkedCrop.Value.Y == this.targetCrop.Y)
@@ -1238,6 +1266,95 @@ namespace HectorMods.FarmHelpers.Tasks
             this.Monitor.Log($"Gustavo harvested crop {this.targetCrop}: {string.Join(", ", captured.Select(i => $"{i.Stack}x {i.DisplayName}"))} ({this.HarvestedToday} tiles today, carrying {this.CarryingCount}, {this.ScanRipeCrops(farm).Count} ripe crops left).", LogLevel.Info);
             // Exactly one crop tile per wait cycle; next target (ripe
             // first, then dry) is chosen only now, from here.
+        }
+
+        /// <summary>
+        /// v0.3.3: after a successful captured harvest, ensure the
+        /// crop state advanced. Vanilla normally removes a non-regrow
+        /// crop or restarts the regrow countdown itself; on Hector's
+        /// setup it did neither for the parsnip at {72,30} (harvested
+        /// 19 times). Only intervene when the SAME crop object is
+        /// still present, still ripe, and its phase/fullyGrown/
+        /// dayOfCurrentPhase are unchanged from before the harvest --
+        /// if vanilla already advanced it, leave it exactly as-is.
+        /// Regrow reset mirrors vanilla: fullyGrown=true and
+        /// dayOfCurrentPhase=regrowAfterHarvest (counts DOWN to 0,
+        /// which is when IsRipeDirt considers it ripe again).
+        /// </summary>
+        private void AdvanceCropAfterHarvest(HoeDirt dirt, Crop cropBefore,
+            int phaseBefore, bool fullyGrownBefore, int dayOfPhaseBefore)
+        {
+            try
+            {
+                if (dirt.crop == null)
+                {
+                    this.Monitor.Log($"Gustavo: crop at {this.targetCrop} already gone after harvest (vanilla removed it).", LogLevel.Debug);
+                    return;
+                }
+                if (!ReferenceEquals(dirt.crop, cropBefore))
+                {
+                    this.Monitor.Log($"Gustavo: crop at {this.targetCrop} was replaced during harvest, leaving the new crop alone.", LogLevel.Debug);
+                    return;
+                }
+                Crop crop = dirt.crop;
+                bool unchanged = crop.currentPhase.Value == phaseBefore
+                    && crop.fullyGrown.Value == fullyGrownBefore
+                    && crop.dayOfCurrentPhase.Value == dayOfPhaseBefore;
+                if (!unchanged || !IsRipeDirt(dirt))
+                {
+                    this.Monitor.Log($"Gustavo: crop at {this.targetCrop} already advanced by vanilla (phase {phaseBefore}->{crop.currentPhase.Value}, fullyGrown {fullyGrownBefore}->{crop.fullyGrown.Value}, dayOfCurrentPhase {dayOfPhaseBefore}->{crop.dayOfCurrentPhase.Value}).", LogLevel.Debug);
+                    return;
+                }
+                int regrow = 0;
+                try { regrow = crop.regrowAfterHarvest.Value; } catch { regrow = 0; }
+                if (regrow > 0)
+                {
+                    crop.fullyGrown.Value = true;
+                    crop.dayOfCurrentPhase.Value = regrow;
+                    this.Monitor.Log($"Gustavo: regrow crop at {this.targetCrop} was still ripe/unchanged after harvest; reset regrow countdown to {regrow} days.", LogLevel.Info);
+                }
+                else
+                {
+                    dirt.crop = null;
+                    this.Monitor.Log($"Gustavo: non-regrow crop at {this.targetCrop} was still ripe/unchanged after harvest; removed it so it cannot be harvested again.", LogLevel.Info);
+                }
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"Gustavo: could not advance crop at {this.targetCrop} after harvest ({ex.GetType().Name}: {ex.Message}); tile is blacklisted for today anyway.", LogLevel.Warn);
+            }
+        }
+
+        /// <summary>
+        /// v0.3.3: remove only HUD messages that appeared during the
+        /// harvest call and match a captured item's display name, so
+        /// Hector no longer sees a pickup notice for produce Gustavo
+        /// took to his own chest. Unrelated messages are untouched.
+        /// </summary>
+        private void SuppressCapturedPickupHud(
+            List<HUDMessage> hudBefore, List<Item> captured)
+        {
+            try
+            {
+                var names = new HashSet<string>(
+                    captured.Select(i => i.DisplayName));
+                var added = Game1.hudMessages
+                    .Where(m => !hudBefore.Contains(m)).ToList();
+                foreach (HUDMessage message in added)
+                {
+                    string text = message?.message;
+                    if (text != null && names.Any(n =>
+                        !string.IsNullOrEmpty(n) && text.Contains(n)))
+                    {
+                        Game1.hudMessages.Remove(message);
+                        this.Monitor.Log($"Gustavo: suppressed player pickup HUD for captured harvest ('{text}').", LogLevel.Debug);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"Gustavo: could not suppress pickup HUD ({ex.GetType().Name}: {ex.Message}).", LogLevel.Debug);
+            }
         }
 
         /// <summary>One player-inventory slot before a harvest.</summary>
