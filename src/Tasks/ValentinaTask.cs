@@ -107,9 +107,13 @@ namespace HectorMods.FarmHelpers.Tasks
         private bool breakEscaping;
         private bool breakExiting;
         // Break pose frames live in rows 4-6 of valentina.png (sheet is
-        // 64x224: 4 walking rows + phone-talking row + the same poses
+        // 64x480: 4 walking rows + phone-talking row + the same poses
         // with left/right foot raised for strolling steps), frames 16-27.
+        // Basket rows (v0.4.0): empty 7-10, full with eggs 11-14; each
+        // group is down/right/up/left like rows 0-3.
         private const int BreakFrameBase = 16;
+        private const int BasketEmptyFrameBase = 28;
+        private const int BasketFullFrameBase = 44;
 
         public NPC Npc { get; private set; }
         public int CollectedToday { get; private set; }
@@ -652,6 +656,9 @@ namespace HectorMods.FarmHelpers.Tasks
 
         private void UpdateIdle(GameLocation location, double dt)
         {
+            // No work: basket away, plain standing pose.
+            if (this.Npc.Sprite != null && this.Npc.Sprite.CurrentFrame >= BasketEmptyFrameBase)
+                this.Npc.Sprite.CurrentFrame = this.SpriteRow() * 4;
             if (this.depositCooldown > 0)
                 this.depositCooldown -= dt;
             if (this.rescanTimer > 0)
@@ -1057,6 +1064,7 @@ namespace HectorMods.FarmHelpers.Tasks
 
         private void UpdateCollectWait(GameLocation location, double dt)
         {
+            this.AnimateBasketWait(dt);
             this.waitTimer -= dt;
             if (this.waitTimer > 0)
                 return;
@@ -1114,6 +1122,7 @@ namespace HectorMods.FarmHelpers.Tasks
 
         private void UpdateDepositWait(GameLocation location, double dt)
         {
+            this.AnimateBasketWait(dt);
             this.waitTimer -= dt;
             if (this.waitTimer > 0)
                 return;
@@ -1334,7 +1343,28 @@ namespace HectorMods.FarmHelpers.Tasks
             if (delta.LengthSquared() > 0.01f)
                 this.FaceDirection(delta);
             if (this.Npc.Sprite != null)
-                this.Npc.Sprite.CurrentFrame = this.SpriteRow() * 4;
+                this.Npc.Sprite.CurrentFrame = this.BasketFrameBase() + this.SpriteRow() * 4;
+        }
+
+        /// <summary>Basket rows: empty hands, empty basket; carrying, eggs show.</summary>
+        private int BasketFrameBase()
+        {
+            return this.carry.Count > 0 ? BasketFullFrameBase : BasketEmptyFrameBase;
+        }
+
+        /// <summary>Basket while working (collect/building/deposit), none idle/break.</summary>
+        private int WalkFrameBase()
+        {
+            return this.goal == Goal.None ? 0 : this.BasketFrameBase();
+        }
+
+        /// <summary>Gentle basket bob while collecting/depositing.</summary>
+        private void AnimateBasketWait(double dt)
+        {
+            this.walkAnimTimer += dt;
+            if (this.Npc.Sprite != null)
+                this.Npc.Sprite.CurrentFrame = this.BasketFrameBase() + this.SpriteRow() * 4
+                    + (int)(this.walkAnimTimer * 3) % 2 * 2;
         }
 
         // Sprite sheet rows are down/right/up/left, while facing values are up/right/down/left.
@@ -1355,7 +1385,7 @@ namespace HectorMods.FarmHelpers.Tasks
                 return;
             this.walkAnimTimer += dt;
             int frame = (int)(this.walkAnimTimer * 6) % 4;
-            this.Npc.Sprite.CurrentFrame = this.SpriteRow() * 4 + frame;
+            this.Npc.Sprite.CurrentFrame = this.WalkFrameBase() + this.SpriteRow() * 4 + frame;
         }
     }
 }
