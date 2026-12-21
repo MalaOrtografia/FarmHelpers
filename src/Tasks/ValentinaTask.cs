@@ -5,6 +5,7 @@ using Microsoft.Xna.Framework;
 using StardewModdingAPI;
 using StardewValley;
 using StardewValley.Buildings;
+using StardewValley.Objects;
 using HectorMods.FarmHelpers.Helpers;
 
 namespace HectorMods.FarmHelpers.Tasks
