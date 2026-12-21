@@ -33,6 +33,7 @@ namespace HectorMods.FarmHelpers
         private bool pendingQuestionMenuSeen;
         private double pendingQuestionTimer;
         private double waitingEnsureTimer;
+        private int waitingIndicatorCounter;
 
         public override void Entry(IModHelper helper)
         {
@@ -330,21 +331,24 @@ namespace HectorMods.FarmHelpers
                 this.Valentina.Update(Game1.currentGameTime);
             }
 
-            // v0.5.1: waiting tiles are on the path right in front
-            // of the bus (BusStop is 35x30; road/path at y~10-11).
-            // v0.5.0 used (8,24)/(10,24): far south behind the
-            // fence, off-screen from the bus -- letter arrived but
-            // Héctor could not see them (2026-12-21 test).
+            // v0.5.2: waiting tiles in the MIDDLE of the path
+            // south of the bus door. 1.6 widened BusStop, so the
+            // v0.5.1 tiles (15,11)/(17,11) landed west behind the
+            // bush/ticket machine -- Héctor's 2026-12-21 screenshot
+            // shows only Gustavo's boina peeking over the bush and
+            // he asked for them "más al medio". Path row is y=12;
+            // bus door is around x=20, so they flank it.
             this.waitingEnsureTimer -= Game1.currentGameTime.ElapsedGameTime.TotalSeconds;
             if (this.waitingEnsureTimer <= 0)
             {
                 this.waitingEnsureTimer = 1.0;
+                this.waitingIndicatorCounter++;
                 this.gustavoWaiting = this.ManageWaitingNpc("Gustavo", this.gustavoWaiting,
                     this.State.GustavoHired, this.State.GustavoPaused, this.State.GustavoStartDay,
-                    this.Config.GustavoStartTime, this.Config.GustavoEndTime, new Vector2(15, 11));
+                    this.Config.GustavoStartTime, this.Config.GustavoEndTime, new Vector2(19, 12));
                 this.valentinaWaiting = this.ManageWaitingNpc("Valentina", this.valentinaWaiting,
                     this.State.ValentinaHired, this.State.ValentinaPaused, this.State.ValentinaStartDay,
-                    this.Config.ValentinaStartTime, this.Config.ValentinaEndTime, new Vector2(17, 11));
+                    this.Config.ValentinaStartTime, this.Config.ValentinaEndTime, new Vector2(21, 12));
             }
         }
 
@@ -498,6 +502,13 @@ namespace HectorMods.FarmHelpers
                 waiting.faceDirection(2);
                 this.Monitor.Log($"{name} repositioned to bus stop waiting tile {tile}.", LogLevel.Info);
             }
+            // v0.5.2: floating "!" over unhired helpers so the
+            // player spots them (only while player is at the stop,
+            // every ~4s, staggered per helper -- not spam).
+            if (!hired && Game1.player != null
+                && Game1.player.currentLocation == busStop
+                && (this.waitingIndicatorCounter + (name == "Valentina" ? 2 : 0)) % 4 == 0)
+                waiting.showTextAboveHead("!", duration: 2500);
             // Face the player when they come close.
             if (Game1.player != null && Game1.player.currentLocation == waiting.currentLocation
                 && Vector2.Distance(Game1.player.Tile, waiting.Tile) <= 3f)
@@ -521,12 +532,23 @@ namespace HectorMods.FarmHelpers
 
         private void OnButtonPressed(object sender, ButtonPressedEventArgs e)
         {
-            if (!Context.IsWorldReady || !Context.IsPlayerFree || !e.Button.IsActionButton())
+            // v0.5.2: two ways to talk (Héctor asked "click/tap
+            // directly on them?" on Android):
+            //  1. Action button near a helper (within ~2.5 tiles).
+            //  2. Tap/click DIRECTLY on the helper sprite
+            //     (MouseLeft, cursor tile on/adjacent to the NPC,
+            //     player within ~3.5 tiles).
+            // IsPlayerFree is false with a menu/dialogue open, so
+            // taps in menus never trigger this.
+            bool isTap = e.Button == SButton.MouseLeft;
+            if (!Context.IsWorldReady || !Context.IsPlayerFree
+                || (!isTap && !e.Button.IsActionButton()))
                 return;
             if (Game1.player == null || this.pendingQuestionHelper != null)
                 return;
             string name = null;
             NPC npc = null;
+            float bestDistance = isTap ? 1.6f : 2.6f;
             foreach (var candidate in new[]
             {
                 ("Gustavo", this.gustavoWaiting), ("Valentina", this.valentinaWaiting),
@@ -534,16 +556,27 @@ namespace HectorMods.FarmHelpers
             })
             {
                 NPC c = candidate.Item2;
-                if (c != null && c.currentLocation == Game1.player.currentLocation
-                    && Vector2.Distance(Game1.player.Tile, c.Tile) <= 1.6f)
+                if (c == null || c.currentLocation != Game1.player.currentLocation)
+                    continue;
+                float playerDistance = Vector2.Distance(Game1.player.Tile, c.Tile);
+                // Tap: measure cursor->NPC (sprite is 2 tiles tall,
+                // Tile is the feet, so tapping the head is ~1 tile
+                // away); action button: measure player->NPC.
+                float distance = isTap
+                    ? Vector2.Distance(e.Cursor.Tile, c.Tile)
+                    : playerDistance;
+                if (distance <= bestDistance && (!isTap || playerDistance <= 3.6f))
                 {
+                    bestDistance = distance;
                     name = candidate.Item1;
                     npc = c;
-                    break;
                 }
             }
             if (npc == null)
                 return;
+            // Consume the tap/action so vanilla doesn't also swing
+            // a tool or open its own interaction on the same press.
+            this.Helper.Input.Suppress(e.Button);
             npc.faceDirection(this.DirectionToward(npc.Tile, Game1.player.Tile));
             string introKey = this.TalkIntroKey(name);
             string intro = name == "Gustavo"
