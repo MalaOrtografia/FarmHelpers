@@ -18,5 +18,21 @@
   "chest.full.gustavo": "Gustavo's chest is full: make room or put his matecito in a bigger chest.",
   "chest.full.valentina": "Valentina's chest is full: make room or put her taco in a bigger chest.",
   "chest.missing.gustavo": "Gustavo could not find his chest: put his matecito in a chest so he can deposit the harvest there.",
-  "chest.missing.valentina": "Valentina could not find her chest: put her taco in a chest so she can deposit the products there."
+  "chest.missing.valentina": "Valentina could not find her chest: put her taco in a chest so she can deposit the products there.",
+  "talk.pause": "Pause for now",
+  "talk.resume": "Come back to work",
+  "talk.fire": "Fire",
+  "talk.nothing": "Nothing",
+  "gustavo.question": "Gustavo looks at you, waiting for your answer.",
+  "valentina.question": "Valentina looks at you, waiting for your answer.",
+  "gustavo.paused-intro": "I am on pause, boss. Should I get back to work or what?",
+  "valentina.paused-intro": "I am on pause. Should I go back to the animals or what?",
+  "gustavo.working-intro": "Hi! I am busy with the crops. Need anything?",
+  "valentina.working-intro": "Hi! I am busy with the animals. Need anything?",
+  "gustavo.resumed": "Great! Back to the farm to water and harvest.",
+  "valentina.resumed": "Great! Back to the farm with the animals.",
+  "gustavo.paused": "Gustavo is paused. He waits at the bus stop.",
+  "valentina.paused": "Valentina is paused. She waits at the bus stop.",
+  "gustavo.fired": "Gustavo no longer works on your farm. If you change your mind, he is at the bus stop.",
+  "valentina.fired": "Valentina no longer works on your farm. If you change your mind, she is at the bus stop."
 }

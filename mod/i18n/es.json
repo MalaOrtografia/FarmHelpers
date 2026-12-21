@@ -18,5 +18,21 @@
   "chest.full.gustavo": "El baúl de Gustavo está lleno: hacé lugar o poné su matecito en un baúl más grande.",
   "chest.full.valentina": "El baúl de Valentina está lleno: hacé lugar o poné su taco en un baúl más grande.",
   "chest.missing.gustavo": "Gustavo no encontró su baúl: poné su matecito en un baúl para que deposite ahí la cosecha.",
-  "chest.missing.valentina": "Valentina no encontró su baúl: poné su taco en un baúl para que deposite ahí los productos."
+  "chest.missing.valentina": "Valentina no encontró su baúl: poné su taco en un baúl para que deposite ahí los productos.",
+  "talk.pause": "Pausar por ahora",
+  "talk.resume": "Que vuelva a trabajar",
+  "talk.fire": "Despedir",
+  "talk.nothing": "Nada",
+  "gustavo.question": "Gustavo te mira, esperando tu respuesta.",
+  "valentina.question": "Valentina te mira, esperando tu respuesta.",
+  "gustavo.paused-intro": "Estoy en pausa, patrón. ¿Vuelvo a trabajar o qué hacemos?",
+  "valentina.paused-intro": "Estoy en pausa. ¿Vuelvo con los animales o qué hacemos?",
+  "gustavo.working-intro": "¡Buenas! Ando con los cultivos. ¿Necesitás algo?",
+  "valentina.working-intro": "¡Buenas! Ando con los animales. ¿Necesitás algo?",
+  "gustavo.resumed": "¡Dale! Vuelvo a la granja a regar y cosechar.",
+  "valentina.resumed": "¡Dale! Vuelvo a la granja con los animales.",
+  "gustavo.paused": "Gustavo quedó en pausa. Te espera en la parada del autobús.",
+  "valentina.paused": "Valentina quedó en pausa. Te espera en la parada del autobús.",
+  "gustavo.fired": "Gustavo ya no trabaja en tu granja. Si cambiás de idea, está en la parada.",
+  "valentina.fired": "Valentina ya no trabaja en tu granja. Si cambiás de idea, está en la parada."
 }
