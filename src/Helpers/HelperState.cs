@@ -7,6 +7,8 @@ namespace HectorMods.FarmHelpers.Helpers
         public bool GustavoHired { get; set; }
         public bool ValentinaHired { get; set; }
         public bool GustavoPaused { get; set; }
+        public bool MatecitoGiven { get; set; }
+        public bool TacoGiven { get; set; }
         public bool ValentinaPaused { get; set; }
     }
 }
