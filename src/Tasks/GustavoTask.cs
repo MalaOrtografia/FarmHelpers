@@ -92,8 +92,8 @@ namespace HectorMods.FarmHelpers.Tasks
 
             this.walking = true;
             this.Npc.controller = new PathFindController(
-                this.Npc, farm, stand, facingDirection: 0,
-                endBehaviorFunction: (character, location) =>
+                this.Npc, farm, stand, 0,
+                (character, location) =>
                 {
                     this.walking = false;
                     this.WaterTile(location, target);
