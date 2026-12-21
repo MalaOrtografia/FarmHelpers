@@ -70,6 +70,7 @@ namespace HectorMods.FarmHelpers.Tasks
 
         private readonly IMonitor Monitor;
         private readonly ModConfig Config;
+        private readonly ITranslationHelper Translation;
         // Cost of stepping onto a planted crop tile in the path search: high enough
         // that he walks around crops, low enough that enclosed crops stay reachable.
         private const int CropTileCost = 8;
@@ -82,6 +83,8 @@ namespace HectorMods.FarmHelpers.Tasks
         private State state = State.Idle;
         private Goal goal = Goal.None;
         private bool warnedNoChestToday;
+        private bool warnedChestFullToday;
+        private double depositCooldown;
         private Point targetCrop;
         private Point standTile;
         private Point? lastWorkedCrop;
@@ -119,10 +122,11 @@ namespace HectorMods.FarmHelpers.Tasks
         public bool IsWorking => this.Npc != null && this.state != State.Idle && this.state != State.Break;
         public bool OnBreak { get; private set; }
 
-        public GustavoTask(IMonitor monitor, ModConfig config)
+        public GustavoTask(IMonitor monitor, ModConfig config, ITranslationHelper translation)
         {
             this.Monitor = monitor;
             this.Config = config;
+            this.Translation = translation;
         }
 
         public void Spawn(GameLocation farm, NPC npc)
@@ -138,6 +142,7 @@ namespace HectorMods.FarmHelpers.Tasks
             this.lastWorkedCrop = null;
             this.lastRowDirectionX = 0;
             this.Monitor.Log($"Gustavo spawned at tile {this.Npc.Tile} with {this.ScanRipeCrops(farm).Count} ripe crops to harvest first and {this.ScanDryCrops(farm).Count} dry crops to water after{(this.carry.Count > 0 ? $", still carrying {this.CarryingCount} harvested items from before" : "")}.", LogLevel.Info);
+            this.LogChestDiagnostic(farm, "spawn");
         }
 
         public void Despawn()
@@ -164,19 +169,28 @@ namespace HectorMods.FarmHelpers.Tasks
         {
             if (this.carry.Count == 0)
                 return;
-            Chest chest = ChestFinder.Find(farm, ChestFinder.MatecitoId);
-            var remaining = new List<Item>();
-            foreach (Item item in this.carry)
+            var found = ChestFinder.FindAnywhere(ChestFinder.MatecitoId, farm);
+            if (found != null)
             {
-                Item leftover = chest?.addItem(item);
-                if (chest != null && leftover == null)
-                    this.Monitor.Log($"Gustavo deposited {item.Stack}x {item.DisplayName} in his matecito chest at end of shift.", LogLevel.Info);
-                else
-                    remaining.Add(leftover ?? item);
+                // A designated chest exists: deposit there, never hand
+                // the harvest to the player just because the walk or
+                // the farm-only search failed (v0.3.1).
+                if (this.DepositCarried(found, "end of shift") == 0)
+                    return;
+                // Chest truly full: leftover goes to the player, but
+                // loudly (log + HUD once a day), never silently.
+                this.Monitor.Log($"Gustavo: matecito chest at {found.Describe()} is full, giving the leftover {this.CarryingCount} harvested items to the player. Make room in that chest or move the matecito to a bigger one.", LogLevel.Warn);
+                this.GiveCarriedToPlayer(farm);
+                return;
             }
-            if (chest == null)
-                this.Monitor.Log($"Gustavo: no matecito chest found, giving {remaining.Sum(i => i.Stack)} harvested items to the player instead. Put his matecito in a chest so he can deposit there.", LogLevel.Warn);
-            foreach (Item item in remaining)
+            this.WarnNoChest();
+            this.Monitor.Log($"Gustavo: no matecito chest found anywhere, giving {this.CarryingCount} harvested items to the player instead. Put his matecito in a chest so he can deposit there.", LogLevel.Warn);
+            this.GiveCarriedToPlayer(farm);
+        }
+
+        private void GiveCarriedToPlayer(GameLocation farm)
+        {
+            foreach (Item item in this.carry)
             {
                 if (!Game1.player.addItemToInventoryBool(item))
                 {
@@ -187,6 +201,98 @@ namespace HectorMods.FarmHelpers.Tasks
             this.carry.Clear();
         }
 
+        /// <summary>
+        /// Deposit everything carried into the designated chest,
+        /// wherever it is. Returns how many stacks remain (chest full).
+        /// </summary>
+        private int DepositCarried(ChestFinder.DesignatedChest found, string context)
+        {
+            var remaining = new List<Item>();
+            foreach (Item item in this.carry)
+            {
+                string label = $"{item.Stack}x {item.DisplayName}";
+                Item leftover = found.Chest.addItem(item);
+                if (leftover == null)
+                    this.Monitor.Log($"Gustavo deposited {label} in his matecito chest ({found.Describe()}, {context}).", LogLevel.Info);
+                else
+                    remaining.Add(leftover);
+            }
+            this.carry.Clear();
+            this.carry.AddRange(remaining);
+            if (remaining.Count > 0)
+            {
+                this.depositCooldown = 60.0; // keep working, retry later
+                this.WarnChestFull(found);
+            }
+            return remaining.Count;
+        }
+
+        private void WarnChestFull(ChestFinder.DesignatedChest found)
+        {
+            this.Monitor.Log($"Gustavo: matecito chest at {found.Describe()} is full, still carrying {this.CarryingCount} harvested items.", LogLevel.Warn);
+            if (!this.warnedChestFullToday)
+            {
+                this.warnedChestFullToday = true;
+                Game1.addHUDMessage(new HUDMessage(this.Translation.Get("chest.full.gustavo")));
+            }
+        }
+
+        private void WarnNoChest()
+        {
+            if (this.warnedNoChestToday)
+                return;
+            this.warnedNoChestToday = true;
+            this.Monitor.Log($"Gustavo: carrying {this.CarryingCount} harvested items but no matecito chest exists anywhere. Put his matecito in a chest and he will deposit there; nothing will be lost meanwhile.", LogLevel.Warn);
+            Game1.addHUDMessage(new HUDMessage(this.Translation.Get("chest.missing.gustavo")));
+        }
+
+        private void LogChestDiagnostic(GameLocation farm, string when)
+        {
+            var found = ChestFinder.FindAnywhere(ChestFinder.MatecitoId, farm);
+            if (found != null)
+                this.Monitor.Log($"Gustavo ({when}): matecito chest found at {found.Describe()} ({found.Chest.Items.Count(i => i != null)} stacks inside).", LogLevel.Info);
+            else
+                this.Monitor.Log($"Gustavo ({when}): NO matecito chest found anywhere (searched farm, all locations and building interiors).", LogLevel.Warn);
+        }
+
+        /// <summary>
+        /// Deposit is due. Walk to the chest if it is on the farm; if
+        /// the walk cannot be pathed (stand tiles blocked, e.g. by the
+        /// neighbouring taco chest) or the chest is in another
+        /// location, deposit into it anyway and log it — the harvest
+        /// must never end up with the player while a designated chest
+        /// exists (v0.3.1).
+        /// </summary>
+        private bool TryDepositDue(GameLocation farm, ChestFinder.DesignatedChest found, string reason)
+        {
+            if (this.carry.Count == 0 || found == null || this.depositCooldown > 0)
+                return false;
+            if (found.Location == farm)
+            {
+                if (this.TryWalkToChest(farm, found.Chest))
+                    return true;
+                this.Monitor.Log($"Gustavo: no reachable stand tile/path to his matecito chest at {found.Describe()}, depositing into it anyway ({reason}).", LogLevel.Warn);
+                this.DepositCarried(found, reason + ", walk failed");
+                return true;
+            }
+            this.Monitor.Log($"Gustavo: matecito chest is at {found.Describe()}, carrying the harvest there to deposit ({reason}).", LogLevel.Info);
+            this.DepositCarried(found, reason);
+            return true;
+        }
+
+        /// <summary>Walk to the chest failed mid-way: deposit anyway.</summary>
+        private void DepositFallback(GameLocation farm, string reason)
+        {
+            var found = ChestFinder.FindAnywhere(ChestFinder.MatecitoId, farm);
+            if (found == null)
+            {
+                this.WarnNoChest();
+                return;
+            }
+            this.Monitor.Log($"Gustavo: {reason}; depositing into his matecito chest at {found.Describe()} anyway.", LogLevel.Warn);
+            this.DepositCarried(found, reason);
+        }
+
         public void ResetDay()
         {
             this.WateredToday = 0;
@@ -194,6 +300,8 @@ namespace HectorMods.FarmHelpers.Tasks
             this.skippedWaterToday.Clear();
             this.skippedHarvestToday.Clear();
             this.warnedNoChestToday = false;
+            this.warnedChestFullToday = false;
+            this.depositCooldown = 0;
             // carry is deliberately NOT cleared: harvest is never lost.
             this.lastWorkedCrop = null;
             this.lastRowDirectionX = 0;
@@ -781,6 +889,8 @@ namespace HectorMods.FarmHelpers.Tasks
 
         private void UpdateIdle(GameLocation farm, double dt)
         {
+            if (this.depositCooldown > 0)
+                this.depositCooldown -= dt;
             // No task, no tool: back to the plain walking rows.
             if (this.Npc.Sprite != null && this.Npc.Sprite.CurrentFrame >= BasketEmptyFrameBase)
                 this.Npc.Sprite.CurrentFrame = this.SpriteRow() * 4;
@@ -792,11 +902,10 @@ namespace HectorMods.FarmHelpers.Tasks
                 return;
             }
 
-            Chest chest = ChestFinder.Find(farm, ChestFinder.MatecitoId);
+            var found = ChestFinder.FindAnywhere(ChestFinder.MatecitoId, farm);
 
             // Full hands: deposit before anything else.
-            if (this.carry.Count > 0 && chest != null && this.CarryingCount >= 10
-                && this.TryWalkToChest(farm, chest))
+            if (this.CarryingCount >= 10 && this.TryDepositDue(farm, found, "full hands"))
                 return;
 
             // FIRST harvest (Héctor: "Primero cosecha y luego riega"):
@@ -811,7 +920,7 @@ namespace HectorMods.FarmHelpers.Tasks
 
             // Harvest phase done: drop the load at the matecito chest
             // before starting to water.
-            if (this.carry.Count > 0 && chest != null && this.TryWalkToChest(farm, chest))
+            if (this.TryDepositDue(farm, found, "after harvest phase"))
                 return;
 
             // THEN water the dry crops, same dynamic nearest route.
@@ -828,13 +937,10 @@ namespace HectorMods.FarmHelpers.Tasks
             }
 
             // No work left: deposit whatever he still carries.
-            if (this.carry.Count > 0 && chest != null && this.TryWalkToChest(farm, chest))
+            if (this.TryDepositDue(farm, found, "no work left"))
                 return;
-            if (this.carry.Count > 0 && chest == null && !this.warnedNoChestToday)
-            {
-                this.warnedNoChestToday = true;
-                this.Monitor.Log($"Gustavo: carrying {this.CarryingCount} harvested items but no matecito chest exists. Put his matecito in a chest and he will deposit there; nothing will be lost meanwhile.", LogLevel.Warn);
-            }
+            if (this.carry.Count > 0 && found == null)
+                this.WarnNoChest();
             this.rescanTimer = 5.0;
         }
 
@@ -847,26 +953,37 @@ namespace HectorMods.FarmHelpers.Tasks
             var parents = new Dictionary<Point, Point>();
             this.RunDijkstra(farm, origin, distances, parents);
 
+            // Prefer the FRONT of the chest (south tile), then the
+            // sides, then the back. With the taco chest right beside
+            // the matecito chest (Héctor's setup) the side tile between
+            // them is the other chest itself and must never be chosen;
+            // solid tiles are absent from distances, so only free,
+            // reachable stand tiles compete here.
             bool found = false;
-            int bestCost = int.MaxValue;
+            double bestScore = double.MaxValue;
             Point bestStand = default;
-            foreach (Point stand in new[]
+            var stands = new[]
             {
-                new Point(chestTile.X, chestTile.Y + 1),
-                new Point(chestTile.X, chestTile.Y - 1),
-                new Point(chestTile.X - 1, chestTile.Y),
-                new Point(chestTile.X + 1, chestTile.Y),
-            })
+                (tile: new Point(chestTile.X, chestTile.Y + 1), penalty: 0.0),  // front
+                (tile: new Point(chestTile.X - 1, chestTile.Y), penalty: 2.0),  // west
+                (tile: new Point(chestTile.X + 1, chestTile.Y), penalty: 2.0),  // east
+                (tile: new Point(chestTile.X, chestTile.Y - 1), penalty: 4.0),  // back
+            };
+            foreach (var (stand, penalty) in stands)
             {
-                if (distances.TryGetValue(stand, out int cost) && cost < bestCost)
+                if (distances.TryGetValue(stand, out int cost)
+                    && cost + penalty < bestScore)
                 {
-                    bestCost = cost;
+                    bestScore = cost + penalty;
                     bestStand = stand;
                     found = true;
                 }
             }
             if (!found)
+            {
+                this.Monitor.Log($"Gustavo: matecito chest at {chestTile} on {farm.Name}, but no free reachable stand tile around it (front {stands[0].tile}, west {stands[1].tile}, east {stands[2].tile}, back {stands[3].tile}); path not found.", LogLevel.Warn);
                 return false;
+            }
 
             this.standTile = bestStand;
             this.goal = Goal.GoDeposit;
@@ -876,7 +993,7 @@ namespace HectorMods.FarmHelpers.Tasks
             this.targetTimer = 0;
             this.targetTimeout = 10.0 + this.path.Count / Math.Max(0.5, this.Config.WalkTilesPerSecond) * 2.5;
             this.state = State.Walking;
-            this.Monitor.Log($"Gustavo heading to his matecito chest at {chestTile} carrying {this.CarryingCount} items (path {this.path.Count} tiles).", LogLevel.Debug);
+            this.Monitor.Log($"Gustavo heading to his matecito chest at {chestTile} on {farm.Name}, stand tile {bestStand}, path found ({this.path.Count} tiles), carrying {this.CarryingCount} items.", LogLevel.Info);
             return true;
         }
 
@@ -886,7 +1003,7 @@ namespace HectorMods.FarmHelpers.Tasks
                 this.goal == Goal.Harvest ? this.IsRipeCrop(farm, this.targetCrop)
                 : this.goal == Goal.Water ? this.IsDryCrop(farm, this.targetCrop)
                 : this.goal == Goal.GoDeposit
-                    && ChestFinder.Find(farm, ChestFinder.MatecitoId) != null;
+                    && ChestFinder.FindAnywhere(ChestFinder.MatecitoId, farm) != null;
             if (!targetStillValid)
             {
                 this.path.Clear();
@@ -900,7 +1017,16 @@ namespace HectorMods.FarmHelpers.Tasks
             this.targetTimer += dt;
             if (this.targetTimer > this.targetTimeout)
             {
-                this.Monitor.Log($"Gustavo: could not reach {(this.goal == Goal.GoDeposit ? "his matecito chest" : $"crop {this.targetCrop}")} in {this.targetTimeout:0}s, skipping it today.", LogLevel.Warn);
+                if (this.goal == Goal.GoDeposit)
+                {
+                    this.DepositFallback(farm, $"could not reach his matecito chest in {this.targetTimeout:0}s");
+                    this.path.Clear();
+                    this.state = State.Idle;
+                    this.goal = Goal.None;
+                    this.rescanTimer = 2.0;
+                    return;
+                }
+                this.Monitor.Log($"Gustavo: could not reach crop {this.targetCrop} in {this.targetTimeout:0}s, skipping it today.", LogLevel.Warn);
                 if (this.goal == Goal.Harvest)
                     this.skippedHarvestToday.Add(this.targetCrop);
                 else if (this.goal == Goal.Water)
@@ -945,12 +1071,21 @@ namespace HectorMods.FarmHelpers.Tasks
                 // placed): recompute once from here, or give up for today.
                 this.Monitor.Log($"Gustavo: path blocked at {nextTile}, recomputing route.", LogLevel.Debug);
                 bool repathed = this.goal == Goal.GoDeposit
-                    ? ChestFinder.Find(farm, ChestFinder.MatecitoId) is Chest chest
-                        && this.TryWalkToChest(farm, chest)
+                    ? ChestFinder.FindAnywhere(ChestFinder.MatecitoId, farm) is ChestFinder.DesignatedChest foundChest
+                        && foundChest.Location == farm
+                        && this.TryWalkToChest(farm, foundChest.Chest)
                     : this.TryChooseNextCrop(farm, new List<Point> { this.targetCrop }, this.goal);
+                if (!repathed && this.goal == Goal.GoDeposit)
+                {
+                    this.DepositFallback(farm, "way to his matecito chest blocked and no alternative route");
+                    this.state = State.Idle;
+                    this.goal = Goal.None;
+                    this.rescanTimer = 2.0;
+                    return;
+                }
                 if (!repathed)
                 {
-                    this.Monitor.Log($"Gustavo: {(this.goal == Goal.GoDeposit ? "matecito chest" : $"crop {this.targetCrop}")} no longer reachable, skipping it today.", LogLevel.Warn);
+                    this.Monitor.Log($"Gustavo: crop {this.targetCrop} no longer reachable, skipping it today.", LogLevel.Warn);
                     if (this.goal == Goal.Harvest)
                         this.skippedHarvestToday.Add(this.targetCrop);
                     else if (this.goal == Goal.Water)
@@ -1092,32 +1227,15 @@ namespace HectorMods.FarmHelpers.Tasks
             this.state = State.Idle;
             this.rescanTimer = 0;
 
-            Chest chest = ChestFinder.Find(farm, ChestFinder.MatecitoId);
-            if (chest == null)
+            var found = ChestFinder.FindAnywhere(ChestFinder.MatecitoId, farm);
+            if (found == null)
             {
                 this.Monitor.Log("Gustavo: matecito chest disappeared before depositing, keeping the harvest.", LogLevel.Warn);
+                this.WarnNoChest();
                 return;
             }
-            var remaining = new List<Item>();
-            int deposited = 0;
-            foreach (Item item in this.carry)
-            {
-                Item leftover = chest.addItem(item);
-                if (leftover == null)
-                {
-                    deposited += item.Stack;
-                    this.Monitor.Log($"Gustavo deposited {item.Stack}x {item.DisplayName} in his matecito chest.", LogLevel.Info);
-                }
-                else
-                {
-                    remaining.Add(leftover);
-                }
-            }
-            this.carry.Clear();
-            this.carry.AddRange(remaining);
-            if (remaining.Count > 0)
-                this.Monitor.Log($"Gustavo: matecito chest is full, still carrying {this.CarryingCount} items.", LogLevel.Warn);
-            else if (deposited > 0 && Game1.currentLocation == farm)
+            if (this.DepositCarried(found, "walked to chest") == 0
+                && Game1.currentLocation == farm)
                 farm.playSound("coin");
         }
 

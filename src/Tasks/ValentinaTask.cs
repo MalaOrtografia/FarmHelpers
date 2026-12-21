@@ -75,6 +75,7 @@ namespace HectorMods.FarmHelpers.Tasks
 
         private readonly IMonitor Monitor;
         private readonly ModConfig Config;
+        private readonly ITranslationHelper Translation;
 
         private readonly Queue<Point> path = new Queue<Point>();
         private readonly List<Item> carry = new List<Item>();
@@ -94,6 +95,8 @@ namespace HectorMods.FarmHelpers.Tasks
         private double walkAnimTimer;
         private int currentDirection = 2;
         private bool warnedNoChestToday;
+        private bool warnedChestFullToday;
+        private double depositCooldown;
         private double breakTimer;
         private readonly Random rng = new Random();
         private Point breakAnchor;
@@ -114,10 +117,11 @@ namespace HectorMods.FarmHelpers.Tasks
         public bool IsWorking => this.Npc != null && this.state != State.Idle && this.state != State.Break;
         public bool OnBreak { get; private set; }
 
-        public ValentinaTask(IMonitor monitor, ModConfig config)
+        public ValentinaTask(IMonitor monitor, ModConfig config, ITranslationHelper translation)
         {
             this.Monitor = monitor;
             this.Config = config;
+            this.Translation = translation;
         }
 
         public void Spawn(GameLocation farm, NPC npc)
@@ -132,6 +136,7 @@ namespace HectorMods.FarmHelpers.Tasks
             this.path.Clear();
             int work = this.ScanWork(farm).Count;
             this.Monitor.Log($"Valentina spawned at tile {this.Npc.Tile} with {work} animal products to collect{(this.carry.Count > 0 ? $", still carrying {this.CarryingCount} from before" : "")}.", LogLevel.Info);
+            this.LogChestDiagnostic(farm, "spawn");
         }
 
         public void Despawn(string reason)
@@ -154,6 +159,8 @@ namespace HectorMods.FarmHelpers.Tasks
             this.CollectedToday = 0;
             this.skippedToday.Clear();
             this.warnedNoChestToday = false;
+            this.warnedChestFullToday = false;
+            this.depositCooldown = 0;
             // carry is deliberately NOT cleared: products are never lost.
         }
 
@@ -168,19 +175,23 @@ namespace HectorMods.FarmHelpers.Tasks
         {
             if (this.carry.Count == 0)
                 return;
-            Chest chest = ChestFinder.Find(farm, ChestFinder.TacoId);
-            var remaining = new List<Item>();
-            foreach (Item item in this.carry)
+            var found = ChestFinder.FindAnywhere(ChestFinder.TacoId, farm);
+            if (found != null)
             {
-                Item leftover = chest?.addItem(item);
-                if (chest != null && leftover == null)
-                    this.Monitor.Log($"Valentina deposited {item.Stack}x {item.DisplayName} in her taco chest at end of shift.", LogLevel.Info);
-                else
-                    remaining.Add(leftover ?? item);
+                if (this.DepositCarried(found, "end of shift") == 0)
+                    return;
+                this.Monitor.Log($"Valentina: taco chest at {found.Describe()} is full, giving the leftover {this.CarryingCount} products to the player. Make room in that chest or move the taco to a bigger one.", LogLevel.Warn);
+                this.GiveCarriedToPlayer(farm);
+                return;
             }
-            if (chest == null)
-                this.Monitor.Log($"Valentina: no taco chest found, giving {remaining.Sum(i => i.Stack)} products to the player instead. Put her taco in a chest so she can deposit there.", LogLevel.Warn);
-            foreach (Item item in remaining)
+            this.WarnNoChest();
+            this.Monitor.Log($"Valentina: no taco chest found anywhere, giving {this.CarryingCount} products to the player instead. Put her taco in a chest so she can deposit there.", LogLevel.Warn);
+            this.GiveCarriedToPlayer(farm);
+        }
+
+        private void GiveCarriedToPlayer(GameLocation farm)
+        {
+            foreach (Item item in this.carry)
             {
                 if (!Game1.player.addItemToInventoryBool(item))
                 {
@@ -189,6 +200,73 @@ namespace HectorMods.FarmHelpers.Tasks
                 }
             }
             this.carry.Clear();
+        }
+
+        /// <summary>
+        /// Deposit everything carried into the designated chest,
+        /// wherever it is. Returns how many stacks remain (chest full).
+        /// </summary>
+        private int DepositCarried(ChestFinder.DesignatedChest found, string context)
+        {
+            var remaining = new List<Item>();
+            foreach (Item item in this.carry)
+            {
+                string label = $"{item.Stack}x {item.DisplayName}";
+                Item leftover = found.Chest.addItem(item);
+                if (leftover == null)
+                    this.Monitor.Log($"Valentina deposited {label} in her taco chest ({found.Describe()}, {context}).", LogLevel.Info);
+                else
+                    remaining.Add(leftover);
+            }
+            this.carry.Clear();
+            this.carry.AddRange(remaining);
+            if (remaining.Count > 0)
+            {
+                this.depositCooldown = 60.0;
+                this.WarnChestFull(found);
+            }
+            return remaining.Count;
+        }
+
+        private void WarnChestFull(ChestFinder.DesignatedChest found)
+        {
+            this.Monitor.Log($"Valentina: taco chest at {found.Describe()} is full, still carrying {this.CarryingCount} products.", LogLevel.Warn);
+            if (!this.warnedChestFullToday)
+            {
+                this.warnedChestFullToday = true;
+                Game1.addHUDMessage(new HUDMessage(this.Translation.Get("chest.full.valentina")));
+            }
+        }
+
+        private void WarnNoChest()
+        {
+            if (this.warnedNoChestToday)
+                return;
+            this.warnedNoChestToday = true;
+            this.Monitor.Log($"Valentina: carrying {this.CarryingCount} products but no taco chest exists anywhere. Put her taco in a chest and she will deposit there; nothing will be lost meanwhile.", LogLevel.Warn);
+            Game1.addHUDMessage(new HUDMessage(this.Translation.Get("chest.missing.valentina")));
+        }
+
+        private void LogChestDiagnostic(GameLocation farm, string when)
+        {
+            var found = ChestFinder.FindAnywhere(ChestFinder.TacoId, farm);
+            if (found != null)
+                this.Monitor.Log($"Valentina ({when}): taco chest found at {found.Describe()} ({found.Chest.Items.Count(i => i != null)} stacks inside).", LogLevel.Info);
+            else
+                this.Monitor.Log($"Valentina ({when}): NO taco chest found anywhere (searched farm, all locations and building interiors).", LogLevel.Warn);
+        }
+
+        /// <summary>Walk to the chest failed: deposit into it anyway.</summary>
+        private void DepositFallback(string reason)
+        {
+            var found = ChestFinder.FindAnywhere(ChestFinder.TacoId, Game1.getFarm());
+            if (found == null)
+            {
+                this.WarnNoChest();
+                return;
+            }
+            this.Monitor.Log($"Valentina: {reason}; depositing into her taco chest at {found.Describe()} anyway.", LogLevel.Warn);
+            this.DepositCarried(found, reason);
         }
 
         // ---------------- scanning ----------------
@@ -574,6 +652,8 @@ namespace HectorMods.FarmHelpers.Tasks
 
         private void UpdateIdle(GameLocation location, double dt)
         {
+            if (this.depositCooldown > 0)
+                this.depositCooldown -= dt;
             if (this.rescanTimer > 0)
             {
                 this.rescanTimer -= dt;
@@ -582,21 +662,34 @@ namespace HectorMods.FarmHelpers.Tasks
 
             GameLocation farm = Game1.getFarm();
             bool onFarm = location == farm;
-            Chest chest = ChestFinder.Find(farm, ChestFinder.TacoId);
+            var found = ChestFinder.FindAnywhere(ChestFinder.TacoId, farm);
             List<WorkTarget> work = this.ScanWork(farm);
             var workHere = work.Where(w => w.Location == location).ToList();
 
             // Deposit trip: full hands, or nothing left to collect anywhere.
-            if (this.carry.Count > 0 && chest != null
+            if (this.carry.Count > 0 && found != null && this.depositCooldown <= 0
                 && (this.CarryingCount >= 10 || work.Count == 0))
             {
-                if (onFarm)
+                if (found.Location == location)
                 {
-                    if (this.TryWalkTo(location, new Point((int)chest.TileLocation.X, (int)chest.TileLocation.Y), Goal.GoDeposit, null))
+                    Point chestTile = found.Tile;
+                    if (this.TryWalkTo(location, chestTile, Goal.GoDeposit, null))
+                    {
+                        this.Monitor.Log($"Valentina heading to her taco chest at {chestTile} on {location.Name}, stand tile {this.standTile}, path found ({this.path.Count} tiles), carrying {this.CarryingCount} products.", LogLevel.Info);
+                        return;
+                    }
+                    this.DepositFallback($"no reachable stand tile/path to her taco chest at {found.Describe()}");
+                    return;
+                }
+                if (found.Location == farm)
+                {
+                    if (this.TryWalkToExit(location))
                         return;
                 }
-                else if (this.TryWalkToExit(location))
+                else
                 {
+                    this.Monitor.Log($"Valentina: taco chest is at {found.Describe()}, carrying the products there to deposit.", LogLevel.Info);
+                    this.DepositCarried(found, "deposit due");
                     return;
                 }
             }
@@ -621,10 +714,21 @@ namespace HectorMods.FarmHelpers.Tasks
                 return;
             }
 
-            if (this.carry.Count > 0 && chest != null)
+            if (this.carry.Count > 0 && found != null && this.depositCooldown <= 0)
             {
-                if (this.TryWalkTo(location, new Point((int)chest.TileLocation.X, (int)chest.TileLocation.Y), Goal.GoDeposit, null))
+                if (found.Location == farm)
+                {
+                    if (this.TryWalkTo(location, found.Tile, Goal.GoDeposit, null))
+                    {
+                        this.Monitor.Log($"Valentina heading to her taco chest at {found.Tile} on {farm.Name}, stand tile {this.standTile}, path found ({this.path.Count} tiles), carrying {this.CarryingCount} products.", LogLevel.Info);
+                        return;
+                    }
+                    this.DepositFallback($"no reachable stand tile/path to her taco chest at {found.Describe()}");
                     return;
+                }
+                this.Monitor.Log($"Valentina: taco chest is at {found.Describe()}, carrying the products there to deposit.", LogLevel.Info);
+                this.DepositCarried(found, "no work left here");
+                return;
             }
 
             var buildingsWithWork = work.Where(w => w.Building != null)
@@ -644,11 +748,8 @@ namespace HectorMods.FarmHelpers.Tasks
                 return;
             }
 
-            if (this.carry.Count > 0 && chest == null && !this.warnedNoChestToday)
-            {
-                this.warnedNoChestToday = true;
-                this.Monitor.Log($"Valentina: carrying {this.CarryingCount} products but no taco chest exists. Put her taco in a chest and she will deposit there; nothing will be lost meanwhile.", LogLevel.Warn);
-            }
+            if (this.carry.Count > 0 && found == null)
+                this.WarnNoChest();
             this.rescanTimer = 5.0;
         }
 
@@ -714,15 +815,29 @@ namespace HectorMods.FarmHelpers.Tasks
             this.RunDijkstra(location, origin, distances, parents);
 
             bool found = false;
-            int bestCost = int.MaxValue;
+            double bestScore = double.MaxValue;
             Point bestStand = default;
             foreach (Point stand in this.StandTiles(destinationTile))
             {
                 if (stand == destinationTile)
                     continue; // stand NEXT TO chest/door/warp, never inside it
-                if (distances.TryGetValue(stand, out int cost) && cost < bestCost)
+                if (!distances.TryGetValue(stand, out int cost))
+                    continue;
+                // Depositing: prefer the FRONT of the chest, then the
+                // sides, then the back (the matecito chest sits right
+                // beside the taco chest; its tile is solid and never
+                // in distances, so it can never be chosen).
+                double penalty = 0;
+                if (goal == Goal.GoDeposit)
                 {
-                    bestCost = cost;
+                    if (stand.Y == destinationTile.Y)
+                        penalty = 2.0;
+                    else if (stand.Y < destinationTile.Y)
+                        penalty = 4.0;
+                }
+                if (cost + penalty < bestScore)
+                {
+                    bestScore = cost + penalty;
                     bestStand = stand;
                     found = true;
                 }
@@ -767,6 +882,16 @@ namespace HectorMods.FarmHelpers.Tasks
             this.targetTimer += dt;
             if (this.targetTimer > this.targetTimeout)
             {
+                if (this.goal == Goal.GoDeposit)
+                {
+                    this.DepositFallback($"could not reach her taco chest in {this.targetTimeout:0}s");
+                    this.path.Clear();
+                    this.state = State.Idle;
+                    this.goal = Goal.None;
+                    this.target = null;
+                    this.rescanTimer = 2.0;
+                    return;
+                }
                 this.Monitor.Log($"Valentina: could not reach her goal ({this.goal}) in {this.targetTimeout:0}s, skipping it today.", LogLevel.Warn);
                 if (this.target != null)
                     this.skippedToday.Add(this.target.Key);
@@ -833,6 +958,15 @@ namespace HectorMods.FarmHelpers.Tasks
                 Goal savedGoal = this.goal;
                 if (!this.TryWalkTo(location, destination, savedGoal, savedBuilding))
                 {
+                    if (savedGoal == Goal.GoDeposit)
+                    {
+                        this.DepositFallback($"way to her taco chest blocked at {nextTile} and no alternative route");
+                        this.state = State.Idle;
+                        this.goal = Goal.None;
+                        this.target = null;
+                        this.rescanTimer = 2.0;
+                        return;
+                    }
                     this.Monitor.Log($"Valentina: way blocked at {nextTile} and no alternative route, skipping.", LogLevel.Warn);
                     if (savedTarget != null)
                         this.skippedToday.Add(savedTarget.Key);
@@ -987,32 +1121,14 @@ namespace HectorMods.FarmHelpers.Tasks
             this.state = State.Idle;
             this.rescanTimer = 0;
 
-            Chest chest = ChestFinder.Find(Game1.getFarm(), ChestFinder.TacoId);
-            if (chest == null)
+            var found = ChestFinder.FindAnywhere(ChestFinder.TacoId, Game1.getFarm());
+            if (found == null)
             {
                 this.Monitor.Log("Valentina: taco chest disappeared before depositing, keeping the products.", LogLevel.Warn);
+                this.WarnNoChest();
                 return;
             }
-            var remaining = new List<Item>();
-            int deposited = 0;
-            foreach (Item item in this.carry)
-            {
-                Item leftover = chest.addItem(item);
-                if (leftover == null)
-                {
-                    deposited += item.Stack;
-                    this.Monitor.Log($"Valentina deposited {item.Stack}x {item.DisplayName} in her taco chest.", LogLevel.Info);
-                }
-                else
-                {
-                    remaining.Add(leftover);
-                }
-            }
-            this.carry.Clear();
-            this.carry.AddRange(remaining);
-            if (remaining.Count > 0)
-                this.Monitor.Log($"Valentina: taco chest is full, still carrying {this.CarryingCount} products.", LogLevel.Warn);
-            else if (deposited > 0)
+            if (this.DepositCarried(found, "walked to chest") == 0)
                 this.PlaySound(location, "coin");
         }
 
