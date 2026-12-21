@@ -23,8 +23,8 @@ namespace HectorMods.FarmHelpers
         public override void Entry(IModHelper helper)
         {
             this.Config = helper.ReadConfig<ModConfig>();
-            this.Gustavo = new GustavoTask(this.Monitor, this.Config);
-            this.Valentina = new ValentinaTask(this.Monitor, this.Config);
+            this.Gustavo = new GustavoTask(this.Monitor, this.Config, this.Helper.Translation);
+            this.Valentina = new ValentinaTask(this.Monitor, this.Config, this.Helper.Translation);
 
             helper.Events.Content.AssetRequested += this.OnAssetRequested;
             helper.Events.GameLoop.DayStarted += this.OnDayStarted;
@@ -260,6 +260,7 @@ namespace HectorMods.FarmHelpers
             }
             else if (!valentinaPresent && this.Valentina.Npc != null)
             {
+                this.Valentina.EndOfShift(farm); // never lose carried products
                 this.Valentina.Despawn("finished for today");
             }
             if (this.Valentina.Npc != null)
