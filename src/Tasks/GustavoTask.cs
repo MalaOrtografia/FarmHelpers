@@ -4,6 +4,7 @@ using System.Linq;
 using Microsoft.Xna.Framework;
 using StardewModdingAPI;
 using StardewValley;
+using StardewValley.Pathfinding;
 using StardewValley.TerrainFeatures;
 using HectorMods.FarmHelpers.Helpers;
 
