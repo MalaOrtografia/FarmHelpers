@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <AssemblyName>HectorMods.FarmHelpers</AssemblyName>
+    <RootNamespace>HectorMods.FarmHelpers</RootNamespace>
+    <EnableHarmony>false</EnableHarmony>
+    <!-- CI: do not deploy into a game Mods folder; workflow packages manually. -->
+    <EnableModDeploy>false</EnableModDeploy>
+    <EnableModZip>false</EnableModZip>
+    <!-- GamePath is passed by CI: -p:GamePath=<reference assemblies folder>.
+         Locally it can come from STARDEW_VALLEY_PATH. -->
+    <GamePath Condition="'$(GamePath)' == ''">$(STARDEW_VALLEY_PATH)</GamePath>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Pathoschild.Stardew.ModBuildConfig" Version="4.1.1" />
+  </ItemGroup>
+</Project>
