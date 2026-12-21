@@ -18,6 +18,7 @@ namespace HectorMods.FarmHelpers
         private HelperState State = new HelperState();
         private GustavoTask Gustavo;
         private ValentinaTask Valentina;
+        private double markerRetryTimer;
 
         public override void Entry(IModHelper helper)
         {
@@ -107,6 +108,62 @@ namespace HectorMods.FarmHelpers
                          ?? new HelperState();
         }
 
+
+        /// <summary>
+        /// Give the player each helper's chest marker once per save
+        /// (matecito for Gustavo's harvest chest, taco for Valentina's
+        /// animal-products chest). Flags persist in save data, so no
+        /// duplicates on reload; if the inventory is full the item is
+        /// NOT marked given and delivery retries until it fits, so a
+        /// marker is never lost.
+        /// </summary>
+        private void TryGiveMarkers()
+        {
+            if (!Context.IsWorldReady || Game1.player == null)
+                return;
+            bool changed = false;
+            changed |= this.TryGiveMarker(
+                ChestFinder.MatecitoId, this.State.MatecitoGiven,
+                () => this.State.MatecitoGiven = true, "marker.matecito.received");
+            changed |= this.TryGiveMarker(
+                ChestFinder.TacoId, this.State.TacoGiven,
+                () => this.State.TacoGiven = true, "marker.taco.received");
+            if (changed)
+                this.SaveState();
+        }
+
+        private bool TryGiveMarker(string itemId, bool alreadyGiven, Action markGiven, string messageKey)
+        {
+            if (alreadyGiven)
+                return false;
+            // Already carrying it (e.g. state lost): don't duplicate.
+            foreach (Item held in Game1.player.Items)
+            {
+                if (held != null && held.ItemId == itemId)
+                {
+                    markGiven();
+                    return true;
+                }
+            }
+            Item marker = ItemRegistry.Create("(O)" + itemId);
+            if (marker == null)
+            {
+                this.Monitor.Log($"Could not create marker item {itemId}.", LogLevel.Warn);
+                return false;
+            }
+            if (!Game1.player.addItemToInventoryBool(marker))
+            {
+                this.Monitor.Log(
+                    $"Player inventory full: marker {itemId} not given yet, will retry.",
+                    LogLevel.Info);
+                return false;
+            }
+            markGiven();
+            Game1.addHUDMessage(new HUDMessage(this.Helper.Translation.Get(messageKey)));
+            this.Monitor.Log($"Gave marker item {itemId} to the player.", LogLevel.Info);
+            return true;
+        }
+
         private bool IsWorkDay()
         {
             if (!this.Config.WorkSunday && SDate.Now().DayOfWeek == DayOfWeek.Sunday)
@@ -121,6 +178,7 @@ namespace HectorMods.FarmHelpers
         {
             this.Gustavo.ResetDay();
             this.Valentina.ResetDay();
+            this.TryGiveMarkers();
 
             // hiring letter: day 3 of spring year 1, or next day on an existing save
             bool letterDue = !this.State.LetterSent
@@ -160,6 +218,16 @@ namespace HectorMods.FarmHelpers
         {
             if (!Context.IsWorldReady)
                 return;
+
+            if (!this.State.MatecitoGiven || !this.State.TacoGiven)
+            {
+                this.markerRetryTimer -= Game1.currentGameTime.ElapsedGameTime.TotalSeconds;
+                if (this.markerRetryTimer <= 0)
+                {
+                    this.markerRetryTimer = 5.0;
+                    this.TryGiveMarkers();
+                }
+            }
 
             GameLocation farm = Game1.getFarm();
 
@@ -248,7 +316,7 @@ namespace HectorMods.FarmHelpers
             this.Helper.Data.WriteSaveData("hectormods-farmhelpers-state", this.State);
         }
 
-        // TODO phase 2: bus-stop hiring dialogue (hire each separately, receive marker item),
+        // TODO phase 2: bus-stop hiring dialogue (hire each separately; markers already given),
         // pause/fire by talking, Gustavo harvesting into the matecito chest,
         // rain behaviour (harvest only), GMCM config menu.
     }
