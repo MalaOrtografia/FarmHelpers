@@ -241,6 +241,7 @@ namespace HectorMods.FarmHelpers
             else if (!gustavoPresent && this.Gustavo.Npc != null)
             {
                 this.Monitor.Log("Gustavo finished for today.", LogLevel.Info);
+                this.Gustavo.EndOfShift(farm); // never lose carried harvest
                 this.Gustavo.Despawn();
             }
             if (this.Gustavo.Npc != null)
@@ -282,8 +283,9 @@ namespace HectorMods.FarmHelpers
 
         private void OnDayEnding(object sender, DayEndingEventArgs e)
         {
-            // Safety net first: anything Valentina still carries gets
-            // deposited (taco chest / player / debris), never lost.
+            // Safety net first: anything either helper still carries
+            // gets deposited (marker chest / player / debris), never lost.
+            this.Gustavo.EndOfShift(Game1.getFarm());
             this.Valentina.EndOfShift(Game1.getFarm());
             int gustavoPay = this.Gustavo.ChargeForToday();
             int valentinaPay = this.Valentina.ChargeForToday();
@@ -317,7 +319,6 @@ namespace HectorMods.FarmHelpers
         }
 
         // TODO phase 2: bus-stop hiring dialogue (hire each separately; markers already given),
-        // pause/fire by talking, Gustavo harvesting into the matecito chest,
-        // rain behaviour (harvest only), GMCM config menu.
+        // pause/fire by talking, rain behaviour (harvest only), GMCM config menu.
     }
 }
