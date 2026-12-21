@@ -2,7 +2,9 @@
 
 Mod de Stardew Valley en desarrollo: Gustavo (argentino) riega y cosecha
 cultivos planta por planta; Valentina (mexicana) recoge productos de
-animales. Cobran por tarea. Versión prototipo 0.1.0.
+animales, los acaricia y abre/cierra los corrales; Gustavo también llena
+el agua de la mascota. Trabajan todos los días y cobran por tarea
+(+50% en días especiales). Versión 0.6.0.
 
 ## Cómo compilar con GitHub Actions
 
@@ -23,7 +25,7 @@ animales. Cobran por tarea. Versión prototipo 0.1.0.
    `Farm Helpers - Gustavo and Valentina` dentro de la carpeta `Mods`
    de SMAPI en tu Android.
 6. Abrí el juego: con `PrototypeMode: true` en `config.json`, Gustavo
-   debería aparecer en la granja a las 7:00 (lunes a sábado) y regar
+   debería aparecer en la granja a las 7:00 (todos los días) y regar
    cultivos secos uno por uno, demorado.
 
 Si la compilación sale en rojo, abrí el paso que falló, copiá el error
