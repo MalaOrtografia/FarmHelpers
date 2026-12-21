@@ -41,7 +41,7 @@ namespace HectorMods.FarmHelpers.Tasks
             public Building Building; // null = outdoors on the farm
             public Point Tile;
             public FarmAnimal Animal; // set for milk/wool, null for ground products
-            public Object GroundObject; // set for ground products, null for animals
+            public StardewValley.Object GroundObject; // set for ground products, null for animals
             public string Key;
         }
 
@@ -173,7 +173,7 @@ namespace HectorMods.FarmHelpers.Tasks
         {
             foreach (var pair in location.objects.Pairs)
             {
-                Object obj = pair.Value;
+                StardewValley.Object obj = pair.Value;
                 if (obj == null || !this.IsGroundProduct(obj))
                     continue;
                 var tile = new Point((int)pair.Key.X, (int)pair.Key.Y);
@@ -200,10 +200,10 @@ namespace HectorMods.FarmHelpers.Tasks
             }
         }
 
-        private bool IsGroundProduct(Object obj)
+        private bool IsGroundProduct(StardewValley.Object obj)
         {
-            return obj.Category == Object.EggCategory
-                || obj.Category == Object.MilkCategory
+            return obj.Category == StardewValley.Object.EggCategory
+                || obj.Category == StardewValley.Object.MilkCategory
                 || GroundProductIds.Contains(obj.ItemId);
         }
 
@@ -628,7 +628,7 @@ namespace HectorMods.FarmHelpers.Tasks
             else
             {
                 var key = new Vector2(target.Tile.X, target.Tile.Y);
-                if (!location.objects.TryGetValue(key, out Object obj) || obj != target.GroundObject)
+                if (!location.objects.TryGetValue(key, out StardewValley.Object obj) || obj != target.GroundObject)
                     return; // already taken (e.g. by the player)
                 location.objects.Remove(key);
                 this.carry.Add(obj);
