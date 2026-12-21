@@ -3,7 +3,7 @@ namespace HectorMods.FarmHelpers
     public class ModConfig
     {
         /// <summary>Prototype: spawn both helpers on the farm even before hiring, to test them working.</summary>
-        public bool PrototypeMode { get; set; } = true;
+        public bool PrototypeMode { get; set; } = false;
 
         // Both helpers work 7:00-19:00 with a lunch break 12:00-14:00
         // (v0.2.0, replacing Gustavo's old 10:00-10:20 mate break and the

@@ -25,6 +25,14 @@ namespace HectorMods.FarmHelpers
         private int matecitoScanMisses;
         private int tacoScanMisses;
         private double markerScanElapsed;
+        // v0.5.0 hiring: unhired/paused helpers waiting at the bus
+        // stop, one-time migration scan, pending talk question.
+        private NPC gustavoWaiting;
+        private NPC valentinaWaiting;
+        private int migrationScanMisses;
+        private string pendingQuestionHelper;
+        private bool pendingQuestionMenuSeen;
+        private double pendingQuestionTimer;
 
         public override void Entry(IModHelper helper)
         {
@@ -37,6 +45,7 @@ namespace HectorMods.FarmHelpers
             helper.Events.GameLoop.DayEnding += this.OnDayEnding;
             helper.Events.GameLoop.UpdateTicked += this.OnUpdateTicked;
             helper.Events.GameLoop.SaveLoaded += this.OnSaveLoaded;
+            helper.Events.Input.ButtonPressed += this.OnButtonPressed;
         }
 
         // ---------- custom items: matecito + taco (inedible, unsellable markers) ----------
@@ -112,6 +121,10 @@ namespace HectorMods.FarmHelpers
         {
             this.State = this.Helper.Data.ReadSaveData<HelperState>("hectormods-farmhelpers-state")
                          ?? new HelperState();
+            this.gustavoWaiting = null;
+            this.valentinaWaiting = null;
+            this.migrationScanMisses = 0;
+            this.pendingQuestionHelper = null;
         }
 
 
@@ -132,12 +145,16 @@ namespace HectorMods.FarmHelpers
                 return;
             this.markerScanElapsed += 5.0; // called on the 5s retry timer
             bool changed = false;
-            changed |= this.TryGiveMarker(
-                ChestFinder.MatecitoId, this.State.MatecitoGiven,
-                () => this.State.MatecitoGiven = true, "marker.matecito.received");
-            changed |= this.TryGiveMarker(
-                ChestFinder.TacoId, this.State.TacoGiven,
-                () => this.State.TacoGiven = true, "marker.taco.received");
+            // v0.5.0: markers are given on hire (or in prototype
+            // mode), never automatically to a brand-new save.
+            if (this.State.GustavoHired || this.Config.PrototypeMode)
+                changed |= this.TryGiveMarker(
+                    ChestFinder.MatecitoId, this.State.MatecitoGiven,
+                    () => this.State.MatecitoGiven = true, "marker.matecito.received");
+            if (this.State.ValentinaHired || this.Config.PrototypeMode)
+                changed |= this.TryGiveMarker(
+                    ChestFinder.TacoId, this.State.TacoGiven,
+                    () => this.State.TacoGiven = true, "marker.taco.received");
             if (changed)
                 this.SaveState();
         }
@@ -222,19 +239,17 @@ namespace HectorMods.FarmHelpers
         {
             this.Gustavo.ResetDay();
             this.Valentina.ResetDay();
+            // v0.5.0: run migration + letter right at day start
+            // (6:00), not only on the 5s timer, so an existing save
+            // has its helpers hired before the 7:00 shift starts
+            // the same day. The timer keeps retrying if the first
+            // chest scan misses.
+            this.RunMigrationScan();
+            this.MaybeSendLetter();
             this.TryGiveMarkers();
-
-            // hiring letter: day 3 of spring year 1, or next day on an existing save
-            bool letterDue = !this.State.LetterSent
-                && (Game1.year > 1
-                    || Game1.currentSeason != "spring"
-                    || Game1.dayOfMonth >= this.Config.LetterDay);
-            if (letterDue && !this.Config.PrototypeMode)
-            {
-                Game1.player.mailForTomorrow.Add("HectorMods.FarmHelpers.Letter");
-                this.State.LetterSent = true;
-                this.SaveState();
-            }
+            // v0.5.0: letter is sent from the update tick, only
+            // after the one-time migration scan has resolved, so an
+            // existing save with markers never gets a letter.
         }
 
         /// <summary>
@@ -263,15 +278,15 @@ namespace HectorMods.FarmHelpers
             if (!Context.IsWorldReady)
                 return;
 
-            if (!this.State.MatecitoGiven || !this.State.TacoGiven)
+            this.markerRetryTimer -= Game1.currentGameTime.ElapsedGameTime.TotalSeconds;
+            if (this.markerRetryTimer <= 0)
             {
-                this.markerRetryTimer -= Game1.currentGameTime.ElapsedGameTime.TotalSeconds;
-                if (this.markerRetryTimer <= 0)
-                {
-                    this.markerRetryTimer = 5.0;
-                    this.TryGiveMarkers();
-                }
+                this.markerRetryTimer = 5.0;
+                this.RunMigrationScan();
+                this.MaybeSendLetter();
+                this.TryGiveMarkers();
             }
+            this.UpdatePendingQuestion(Game1.currentGameTime);
 
             GameLocation farm = Game1.getFarm();
 
@@ -313,6 +328,13 @@ namespace HectorMods.FarmHelpers
                     this.Config.ValentinaBreakStart, this.Config.ValentinaBreakEnd));
                 this.Valentina.Update(Game1.currentGameTime);
             }
+
+            this.gustavoWaiting = this.ManageWaitingNpc("Gustavo", this.gustavoWaiting,
+                this.State.GustavoHired, this.State.GustavoPaused,
+                this.Config.GustavoStartTime, this.Config.GustavoEndTime, new Vector2(8, 24));
+            this.valentinaWaiting = this.ManageWaitingNpc("Valentina", this.valentinaWaiting,
+                this.State.ValentinaHired, this.State.ValentinaPaused,
+                this.Config.ValentinaStartTime, this.Config.ValentinaEndTime, new Vector2(10, 24));
         }
 
         private NPC CreateHelperNpc(string name, GameLocation location, Vector2 tile)
@@ -355,7 +377,321 @@ namespace HectorMods.FarmHelpers
             }
             this.Gustavo.Despawn();
             this.Valentina.Despawn("day ended");
+            this.RemoveWaitingNpc(ref this.gustavoWaiting);
+            this.RemoveWaitingNpc(ref this.valentinaWaiting);
             this.SaveState();
+        }
+
+
+        // ---------- v0.5.0 hiring: letter, bus stop, talk ----------
+
+        private bool MarkerExists(string itemId, bool givenFlag)
+        {
+            if (givenFlag)
+                return true;
+            foreach (Item held in Game1.player.Items)
+            {
+                if (held != null
+                    && (held.ItemId == itemId
+                        || held.QualifiedItemId == "(O)" + itemId
+                        || held.Name == itemId))
+                    return true;
+            }
+            return ChestFinder.FindAnywhere(itemId, Game1.getFarm()) != null;
+        }
+
+        /// <summary>
+        /// One-time migration (v0.5.0): a save from before hiring
+        /// existed already has the markers in chests/inventory and
+        /// the helpers working. That counts as already hired +
+        /// letter done, so nothing changes for that player. Runs
+        /// on the 5s timer until both markers are found or 3 scans
+        /// with the world loaded found nothing (same lesson as
+        /// v0.3.3: early scans can miss chest contents). Never
+        /// re-runs once done, so firing a helper later sticks
+        /// even though their marker stays in its chest.
+        /// </summary>
+        private void RunMigrationScan()
+        {
+            if (this.State.MigrationDone || !Context.IsWorldReady || Game1.player == null)
+                return;
+            bool gustavoKnown = this.State.GustavoHired
+                || this.MarkerExists(ChestFinder.MatecitoId, this.State.MatecitoGiven);
+            bool valentinaKnown = this.State.ValentinaHired
+                || this.MarkerExists(ChestFinder.TacoId, this.State.TacoGiven);
+            if (gustavoKnown && !this.State.GustavoHired)
+            {
+                this.State.GustavoHired = true;
+                this.State.GustavoPaused = false;
+                this.State.MatecitoGiven = true;
+                this.Monitor.Log("Migration: matecito found, Gustavo counts as already hired.", LogLevel.Info);
+            }
+            if (valentinaKnown && !this.State.ValentinaHired)
+            {
+                this.State.ValentinaHired = true;
+                this.State.ValentinaPaused = false;
+                this.State.TacoGiven = true;
+                this.Monitor.Log("Migration: taco found, Valentina counts as already hired.", LogLevel.Info);
+            }
+            GameLocation farm = Game1.getFarm();
+            bool worldLoaded = farm != null && farm.objects != null && farm.objects.Count() > 0
+                && Game1.locations != null && Game1.locations.Count > 0;
+            if ((gustavoKnown && valentinaKnown) || (worldLoaded && ++this.migrationScanMisses >= 3))
+            {
+                this.State.MigrationDone = true;
+                if (this.State.GustavoHired && this.State.ValentinaHired)
+                    this.State.LetterSent = true; // no letter for an existing save
+                this.Monitor.Log($"Migration done: Gustavo hired={this.State.GustavoHired}, Valentina hired={this.State.ValentinaHired}.", LogLevel.Info);
+            }
+            this.SaveState();
+        }
+
+        private void MaybeSendLetter()
+        {
+            if (this.Config.PrototypeMode || !this.State.MigrationDone || this.State.LetterSent)
+                return;
+            if (this.State.GustavoHired && this.State.ValentinaHired)
+                return;
+            bool letterDue = Game1.year > 1
+                || Game1.currentSeason != "spring"
+                || Game1.dayOfMonth >= this.Config.LetterDay;
+            if (!letterDue)
+                return;
+            const string letterId = "HectorMods.FarmHelpers.Letter";
+            if (!Game1.player.mailbox.Contains(letterId)
+                && !Game1.player.mailReceived.Contains(letterId))
+                Game1.player.mailbox.Add(letterId);
+            this.State.LetterSent = true;
+            // Letter arrives this morning; they wait tomorrow 7:00.
+            this.State.MeetingDay = (int)Game1.stats.DaysPlayed + 1;
+            this.SaveState();
+            this.Monitor.Log($"Hiring letter delivered; helpers wait at the bus stop from day {this.State.MeetingDay}.", LogLevel.Info);
+        }
+
+        private bool MeetingReached()
+        {
+            if (this.State.MeetingDay > 0)
+                return (int)Game1.stats.DaysPlayed >= this.State.MeetingDay;
+            return this.State.LetterSent; // legacy state without a meeting day
+        }
+
+        private NPC ManageWaitingNpc(string name, NPC waiting, bool hired, bool paused,
+            int startTime, int endTime, Vector2 tile)
+        {
+            bool shouldWait = !this.Config.PrototypeMode
+                && this.MeetingReached()
+                && (!hired || paused)
+                && this.IsWorkDay()
+                && Game1.timeOfDay >= startTime
+                && Game1.timeOfDay < endTime;
+            if (!shouldWait)
+            {
+                if (waiting != null)
+                {
+                    waiting.currentLocation?.characters.Remove(waiting);
+                    this.Monitor.Log($"{name} left the bus stop.", LogLevel.Info);
+                }
+                return null;
+            }
+            if (waiting == null)
+            {
+                GameLocation busStop = Game1.getLocationFromName("BusStop");
+                if (busStop == null)
+                    return null;
+                waiting = this.CreateHelperNpc(name, busStop, tile);
+                waiting.faceDirection(2);
+                busStop.addCharacter(waiting);
+                this.Monitor.Log($"{name} waiting at the bus stop ({(paused ? "paused" : "not hired yet")}).", LogLevel.Info);
+            }
+            // Face the player when they come close.
+            if (Game1.player != null && Game1.player.currentLocation == waiting.currentLocation
+                && Vector2.Distance(Game1.player.Tile, waiting.Tile) <= 3f)
+                waiting.faceDirection(this.DirectionToward(waiting.Tile, Game1.player.Tile));
+            return waiting;
+        }
+
+        private void RemoveWaitingNpc(ref NPC waiting)
+        {
+            waiting?.currentLocation?.characters.Remove(waiting);
+            waiting = null;
+        }
+
+        private int DirectionToward(Vector2 from, Vector2 to)
+        {
+            Vector2 diff = to - from;
+            if (Math.Abs(diff.X) > Math.Abs(diff.Y))
+                return diff.X > 0 ? 1 : 3;
+            return diff.Y > 0 ? 2 : 0;
+        }
+
+        private void OnButtonPressed(object sender, ButtonPressedEventArgs e)
+        {
+            if (!Context.IsWorldReady || !Context.IsPlayerFree || !e.Button.IsActionButton())
+                return;
+            if (Game1.player == null || this.pendingQuestionHelper != null)
+                return;
+            string name = null;
+            NPC npc = null;
+            foreach (var candidate in new[]
+            {
+                ("Gustavo", this.gustavoWaiting), ("Valentina", this.valentinaWaiting),
+                ("Gustavo", this.Gustavo.Npc), ("Valentina", this.Valentina.Npc)
+            })
+            {
+                NPC c = candidate.Item2;
+                if (c != null && c.currentLocation == Game1.player.currentLocation
+                    && Vector2.Distance(Game1.player.Tile, c.Tile) <= 1.6f)
+                {
+                    name = candidate.Item1;
+                    npc = c;
+                    break;
+                }
+            }
+            if (npc == null)
+                return;
+            npc.faceDirection(this.DirectionToward(npc.Tile, Game1.player.Tile));
+            string introKey = this.TalkIntroKey(name);
+            string intro = name == "Gustavo"
+                ? this.Helper.Translation.Get(introKey, new
+                {
+                    water = this.Config.GustavoWateringPrice,
+                    harvest = this.Config.GustavoHarvestPrice
+                })
+                : this.Helper.Translation.Get(introKey, new { price = this.Config.ValentinaAnimalPrice });
+            var dialogue = new Dialogue(npc, null, intro);
+            npc.CurrentDialogue.Push(dialogue);
+            Game1.drawDialogue(npc);
+            this.pendingQuestionHelper = name;
+            this.pendingQuestionMenuSeen = false;
+            this.pendingQuestionTimer = 0;
+        }
+
+        private string TalkIntroKey(string name)
+        {
+            bool hired = name == "Gustavo" ? this.State.GustavoHired : this.State.ValentinaHired;
+            bool paused = name == "Gustavo" ? this.State.GustavoPaused : this.State.ValentinaPaused;
+            string prefix = name.ToLowerInvariant();
+            if (!hired)
+                return prefix + ".intro";
+            return prefix + (paused ? ".paused-intro" : ".working-intro");
+        }
+
+        /// <summary>After the intro dialogue box closes, show the choice.</summary>
+        private void UpdatePendingQuestion(GameTime time)
+        {
+            if (this.pendingQuestionHelper == null)
+                return;
+            this.pendingQuestionTimer += time.ElapsedGameTime.TotalSeconds;
+            if (Game1.activeClickableMenu != null)
+            {
+                this.pendingQuestionMenuSeen = true;
+                return;
+            }
+            if (!this.pendingQuestionMenuSeen && this.pendingQuestionTimer < 2.0)
+                return; // dialogue may not have opened yet
+            string name = this.pendingQuestionHelper;
+            this.pendingQuestionHelper = null;
+            if (this.pendingQuestionTimer > 60.0)
+                return;
+            bool hired = name == "Gustavo" ? this.State.GustavoHired : this.State.ValentinaHired;
+            bool paused = name == "Gustavo" ? this.State.GustavoPaused : this.State.ValentinaPaused;
+            var answers = new List<Response>();
+            if (!hired)
+            {
+                answers.Add(new Response("hire", this.Helper.Translation.Get("hire.yes")));
+                answers.Add(new Response("nothing", this.Helper.Translation.Get("hire.no")));
+            }
+            else if (paused)
+            {
+                answers.Add(new Response("resume", this.Helper.Translation.Get("talk.resume")));
+                answers.Add(new Response("fire", this.Helper.Translation.Get("talk.fire")));
+                answers.Add(new Response("nothing", this.Helper.Translation.Get("talk.nothing")));
+            }
+            else
+            {
+                answers.Add(new Response("pause", this.Helper.Translation.Get("talk.pause")));
+                answers.Add(new Response("fire", this.Helper.Translation.Get("talk.fire")));
+                answers.Add(new Response("nothing", this.Helper.Translation.Get("talk.nothing")));
+            }
+            string question = this.Helper.Translation.Get(name.ToLowerInvariant() + ".question");
+            Game1.currentLocation.createQuestionDialogue(question, answers.ToArray(),
+                (who, answer) => this.HandleTalkAnswer(name, answer));
+        }
+
+        private void HandleTalkAnswer(string name, string answer)
+        {
+            bool isGustavo = name == "Gustavo";
+            string prefix = name.ToLowerInvariant();
+            GameLocation farm = Game1.getFarm();
+            switch (answer)
+            {
+                case "hire":
+                    if (isGustavo) { this.State.GustavoHired = true; this.State.GustavoPaused = false; }
+                    else { this.State.ValentinaHired = true; this.State.ValentinaPaused = false; }
+                    this.SaveState();
+                    this.TryGiveMarkers(); // marker on hire; retries if inventory full
+                    this.ShowHelperDialogue(name, prefix + ".hired");
+                    this.Monitor.Log($"{name} hired at the bus stop; walks to the farm for the current/next shift.", LogLevel.Info);
+                    break;
+                case "resume":
+                    if (isGustavo) this.State.GustavoPaused = false;
+                    else this.State.ValentinaPaused = false;
+                    this.SaveState();
+                    this.ShowHelperDialogue(name, prefix + ".resumed");
+                    this.Monitor.Log($"{name} resumed work.", LogLevel.Info);
+                    break;
+                case "pause":
+                    if (isGustavo)
+                    {
+                        this.State.GustavoPaused = true;
+                        this.Gustavo.EndOfShift(farm);
+                        this.Gustavo.Despawn();
+                    }
+                    else
+                    {
+                        this.State.ValentinaPaused = true;
+                        this.Valentina.EndOfShift(farm);
+                        this.Valentina.Despawn("paused by player");
+                    }
+                    this.SaveState();
+                    Game1.addHUDMessage(new HUDMessage(this.Helper.Translation.Get(prefix + ".paused")));
+                    this.Monitor.Log($"{name} paused by player; waits at the bus stop.", LogLevel.Info);
+                    break;
+                case "fire":
+                    if (isGustavo)
+                    {
+                        this.State.GustavoHired = false;
+                        this.State.GustavoPaused = false;
+                        this.Gustavo.EndOfShift(farm);
+                        this.Gustavo.Despawn();
+                    }
+                    else
+                    {
+                        this.State.ValentinaHired = false;
+                        this.State.ValentinaPaused = false;
+                        this.Valentina.EndOfShift(farm);
+                        this.Valentina.Despawn("fired by player");
+                    }
+                    this.SaveState();
+                    Game1.addHUDMessage(new HUDMessage(this.Helper.Translation.Get(prefix + ".fired")));
+                    this.Monitor.Log($"{name} fired by player; marker stays with the player, waits at the bus stop.", LogLevel.Info);
+                    break;
+            }
+        }
+
+        private void ShowHelperDialogue(string name, string textKey)
+        {
+            NPC npc = name == "Gustavo"
+                ? (this.gustavoWaiting ?? this.Gustavo.Npc)
+                : (this.valentinaWaiting ?? this.Valentina.Npc);
+            if (npc == null)
+            {
+                Game1.addHUDMessage(new HUDMessage(this.Helper.Translation.Get(textKey)));
+                return;
+            }
+            var dialogue = new Dialogue(npc, null, this.Helper.Translation.Get(textKey));
+            npc.CurrentDialogue.Push(dialogue);
+            Game1.drawDialogue(npc);
         }
 
         private void SaveState()
@@ -363,7 +699,8 @@ namespace HectorMods.FarmHelpers
             this.Helper.Data.WriteSaveData("hectormods-farmhelpers-state", this.State);
         }
 
-        // TODO phase 2: bus-stop hiring dialogue (hire each separately; markers already given),
-        // pause/fire by talking, rain behaviour (harvest only), GMCM config menu.
+        // TODO phase 2: rain behaviour (harvest only), GMCM config menu,
+        // true walk-in from the bus-stop road (hire/resume currently
+        // spawns at the farmhouse on the next tick).
     }
 }
