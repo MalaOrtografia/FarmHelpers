@@ -4,6 +4,8 @@ using System.Linq;
 using Microsoft.Xna.Framework;
 using StardewModdingAPI;
 using StardewValley;
+using StardewValley.Objects;
+using StardewValley.Locations;
 using StardewValley.TerrainFeatures;
 
 namespace HectorMods.FarmHelpers.Tasks
@@ -67,6 +69,7 @@ namespace HectorMods.FarmHelpers.Tasks
         private double strollTimer;
         private double strollTimeout;
         private double strideTimer;
+        private bool breakEscaping;
         // Break pose frames live in rows 4-6 of gustavo.png (sheet is
         // 64x224: 4 walking rows + mate-drinking row + the same poses
         // with left/right foot raised for strolling steps), frames 16-27.
@@ -270,10 +273,124 @@ namespace HectorMods.FarmHelpers.Tasks
         /// <summary>Walking cost of entering a tile, or -1 if impassable.</summary>
         private int TileStepCost(GameLocation farm, Point tile)
         {
-            if (!farm.isTilePassable(new xTile.Dimensions.Location(tile.X, tile.Y), Game1.viewport))
+            if (this.IsSolidTile(farm, tile))
                 return -1;
             return this.HasPlantedCrop(farm, tile) ? CropTileCost : 1;
         }
+        // ---------- collision (v0.2.2) ----------
+        // isTilePassable alone only checks the map, so helpers walked
+        // straight through chests, machines, fences and buildings.
+        // This solid-tile set is the real collision: map-impassable
+        // tiles, non-passable objects (chests, machines, fences with
+        // closed gates, sprinklers...), trees/bushes/clumps, building
+        // footprints (except the human door), furniture, other
+        // characters and farm animals. Cached briefly because animals
+        // move and gates open/close.
+        private HashSet<Point> solidCache;
+        private GameLocation solidCacheLocation;
+        private double solidCacheTime = -10;
+
+        private HashSet<Point> GetSolidTiles(GameLocation location)
+        {
+            double now = Game1.currentGameTime?.TotalGameTime.TotalSeconds ?? 0;
+            if (this.solidCache != null && this.solidCacheLocation == location
+                && now - this.solidCacheTime < 0.5)
+                return this.solidCache;
+            var solid = new HashSet<Point>();
+            int width = location.Map?.Layers?[0]?.LayerWidth ?? 0;
+            int height = location.Map?.Layers?[0]?.LayerHeight ?? 0;
+            for (int x = 0; x < width; x++)
+                for (int y = 0; y < height; y++)
+                    if (!location.isTilePassable(new xTile.Dimensions.Location(x, y), Game1.viewport))
+                        solid.Add(new Point(x, y));
+            foreach (var obj in location.objects.Values)
+            {
+                if (obj is Fence fence && fence.isGate.Value && fence.gatePosition.Value != 0)
+                    continue; // open gate: walk through
+                if (obj.isPassable())
+                    continue;
+                AddBoxTiles(solid, obj.boundingBox.Value);
+            }
+            foreach (var pair in location.terrainFeatures.Pairs)
+            {
+                if (pair.Value is HoeDirt || pair.Value is Flooring || pair.Value is Grass)
+                    continue;
+                solid.Add(new Point((int)pair.Key.X, (int)pair.Key.Y));
+            }
+            foreach (var feature in location.largeTerrainFeatures)
+                AddBoxTiles(solid, feature.boundingBox.Value);
+            foreach (var clump in location.resourceClumps)
+                AddBoxTiles(solid, clump.boundingBox.Value);
+            foreach (var building in location.buildings)
+            {
+                Point door = new Point(
+                    building.tileX.Value + building.humanDoor.Value.X,
+                    building.tileY.Value + building.humanDoor.Value.Y);
+                for (int x = building.tileX.Value; x < building.tileX.Value + building.tilesWide.Value; x++)
+                    for (int y = building.tileY.Value; y < building.tileY.Value + building.tilesHigh.Value; y++)
+                        if (new Point(x, y) != door)
+                            solid.Add(new Point(x, y));
+            }
+            foreach (var item in location.furniture)
+                AddBoxTiles(solid, item.boundingBox.Value);
+            foreach (var character in location.characters)
+                if (character != this.Npc)
+                    solid.Add(new Point((int)character.Tile.X, (int)character.Tile.Y));
+            if (location is Farm farmLoc)
+                foreach (var animal in farmLoc.animals.Values)
+                    solid.Add(new Point((int)animal.Tile.X, (int)animal.Tile.Y));
+            if (location is AnimalHouse animalHouse)
+                foreach (var animal in animalHouse.animals.Values)
+                    solid.Add(new Point((int)animal.Tile.X, (int)animal.Tile.Y));
+            this.solidCache = solid;
+            this.solidCacheLocation = location;
+            this.solidCacheTime = now;
+            return solid;
+        }
+
+        private static void AddBoxTiles(HashSet<Point> solid, Rectangle box)
+        {
+            if (box.Width <= 0 || box.Height <= 0)
+                return;
+            int x0 = box.Left / Game1.tileSize;
+            int x1 = (box.Right - 1) / Game1.tileSize;
+            int y0 = box.Top / Game1.tileSize;
+            int y1 = (box.Bottom - 1) / Game1.tileSize;
+            for (int x = x0; x <= x1; x++)
+                for (int y = y0; y <= y1; y++)
+                    solid.Add(new Point(x, y));
+        }
+
+        private bool IsSolidTile(GameLocation location, Point tile)
+        {
+            return this.GetSolidTiles(location).Contains(tile);
+        }
+
+        /// <summary>
+        /// Tiles the lunch stroll must not step on: anything solid,
+        /// planted crops, grass/flowers and any ground object
+        /// (forage included), plus warp tiles.
+        /// </summary>
+        private bool IsStrollBlocked(GameLocation location, Point tile)
+        {
+            if (this.IsSolidTile(location, tile) || this.HasPlantedCrop(location, tile))
+                return true;
+            var key = new Vector2(tile.X, tile.Y);
+            if (location.objects.TryGetValue(key, out var ignored))
+                return true;
+            if (location.terrainFeatures.TryGetValue(key, out TerrainFeature feature)
+                && feature is Grass)
+                return true;
+            return location.warps.Any(w => w.X == tile.X && w.Y == tile.Y);
+        }
+
+        private bool IsFlooring(GameLocation location, Point tile)
+        {
+            var key = new Vector2(tile.X, tile.Y);
+            return location.terrainFeatures.TryGetValue(key, out TerrainFeature feature)
+                && feature is Flooring;
+        }
+
 
         private bool HasPlantedCrop(GameLocation farm, Point tile)
         {
@@ -332,7 +449,7 @@ namespace HectorMods.FarmHelpers.Tasks
             {
                 this.path.Clear();
                 this.breakAnchor = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
-                this.strollWaitTimer = 2.5; // first sip standing, then stroll
+                this.strollWaitTimer = this.IsStrollBlocked(Game1.getFarm(), this.breakAnchor) ? 0 : 2.5; // exit crops first, else first sip standing
                 this.strideTimer = 0;
                 this.state = State.Break;
                 this.currentDirection = 2; // face the camera
@@ -425,14 +542,17 @@ namespace HectorMods.FarmHelpers.Tasks
             }
             if (this.path.Count == 0)
             {
+                this.breakEscaping = false;
                 this.strollWaitTimer = 4.0 + this.rng.NextDouble() * 5.0;
                 return false;
             }
 
             Point nextTile = this.path.Peek();
-            if (this.TileStepCost(farm, nextTile) < 0 || this.HasPlantedCrop(farm, nextTile))
+            if (this.TileStepCost(farm, nextTile) < 0
+                || (!this.breakEscaping && this.IsStrollBlocked(farm, nextTile)))
             {
                 this.path.Clear();
+                this.breakEscaping = false;
                 this.strollWaitTimer = 3.0;
                 return false;
             }
@@ -456,32 +576,69 @@ namespace HectorMods.FarmHelpers.Tasks
             var parents = new Dictionary<Point, Point>();
             this.RunDijkstra(farm, origin, distances, parents);
 
-            for (int attempt = 0; attempt < 12; attempt++)
+            // Caught among crops/flowers when the break started: first
+            // walk out to the nearest free tile (the escape leg may
+            // cross crops/grass, never anything solid), then stroll.
+            if (this.IsStrollBlocked(farm, origin))
+            {
+                Point? escape = null;
+                int escapeCost = int.MaxValue;
+                foreach (var pair in distances)
+                {
+                    if (pair.Value == 0 || pair.Value > 16 || pair.Value >= escapeCost)
+                        continue;
+                    if (this.IsStrollBlocked(farm, pair.Key))
+                        continue;
+                    escape = pair.Key;
+                    escapeCost = pair.Value;
+                }
+                if (escape == null)
+                    return false;
+                this.path.Clear();
+                foreach (Point stepTile in this.ReconstructPath(parents, origin, escape.Value))
+                    this.path.Enqueue(stepTile);
+                this.breakEscaping = true;
+                this.breakAnchor = escape.Value;
+                this.strollTimer = 0;
+                this.strollTimeout = 8.0 + this.path.Count * 2.5;
+                return true;
+            }
+
+            // Normal stroll: whole path free of crops/flowers/objects,
+            // preferring paths and destinations on flooring/paths.
+            List<Point> bestSteps = null;
+            Point bestCandidate = default;
+            double bestScore = double.MaxValue;
+            for (int attempt = 0; attempt < 24; attempt++)
             {
                 var candidate = new Point(
                     this.breakAnchor.X + this.rng.Next(-8, 9),
                     this.breakAnchor.Y + this.rng.Next(-8, 9));
                 double fromHere = Vector2.Distance(origin.ToVector2(), candidate.ToVector2());
-                if (fromHere < 3 || fromHere > 10)
-                    continue;
-                if (!distances.ContainsKey(candidate)
-                    || this.TileStepCost(farm, candidate) < 0
-                    || this.HasPlantedCrop(farm, candidate)
-                    || farm.warps.Any(w => w.X == candidate.X && w.Y == candidate.Y))
+                if (fromHere < 3 || fromHere > 10 || !distances.ContainsKey(candidate))
                     continue;
                 List<Point> steps = this.ReconstructPath(parents, origin, candidate);
-                // The whole stroll path must stay out of the crops.
-                if (steps.Exists(t => this.HasPlantedCrop(farm, t)
-                    || farm.warps.Any(w => w.X == t.X && w.Y == t.Y)))
+                if (steps.Exists(t => this.IsStrollBlocked(farm, t)))
                     continue;
-                this.path.Clear();
-                foreach (Point stepTile in steps)
-                    this.path.Enqueue(stepTile);
-                this.strollTimer = 0;
-                this.strollTimeout = 8.0 + this.path.Count * 2.5;
-                return true;
+                int flooringSteps = steps.Count(t => this.IsFlooring(farm, t));
+                double score = fromHere - flooringSteps * 1.5
+                    - (this.IsFlooring(farm, candidate) ? 3.0 : 0.0);
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    bestSteps = steps;
+                    bestCandidate = candidate;
+                }
             }
-            return false;
+            if (bestSteps == null)
+                return false;
+            this.path.Clear();
+            foreach (Point stepTile in bestSteps)
+                this.path.Enqueue(stepTile);
+            this.breakEscaping = false;
+            this.strollTimer = 0;
+            this.strollTimeout = 8.0 + this.path.Count * 2.5;
+            return true;
         }
 
         private void UpdateIdle(GameLocation farm, double dt)
