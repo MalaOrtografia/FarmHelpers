@@ -1,0 +1,16 @@
+{
+  "letter.text": "Hi there! We are Gustavo and Valentina, and we are looking for work on your farm. I water and harvest; Valentina takes care of the animals. We charge per task. Tomorrow at 7:00 we will wait for you at the bus stop. — Gustavo and Valentina",
+  "gustavo.intro": "I am Gustavo. I water and harvest your crops, plant by plant. {{water}}g per watering, {{harvest}}g per harvest. Will you hire me?",
+  "valentina.intro": "I am Valentina. I collect your animal products, nice and calm. {{price}}g per animal. Will you hire me?",
+  "hire.yes": "Hire",
+  "hire.no": "Not now",
+  "gustavo.hired": "Great! Put my matecito in a chest and I will leave the harvest there.",
+  "valentina.hired": "Perfect! Put my taco in a chest and I will leave the animal products there.",
+  "item.matecito.name": "Gustavo's Matecito",
+  "item.matecito.description": "Put it in a chest: Gustavo will deposit the harvest there. Not edible, not for sale.",
+  "item.taco.name": "Valentina's Taco",
+  "item.taco.description": "Put it in a chest: Valentina will deposit animal products there. Not edible, not for sale.",
+  "report.gustavo": "Gustavo watered {{watered}} and harvested {{harvested}} crops. Paid {{paid}}g.",
+  "report.valentina": "Valentina collected {{count}} animal products. Paid {{paid}}g.",
+  "report.no-chest": "{{name}} has no chest: put the marker item in a chest."
+}
