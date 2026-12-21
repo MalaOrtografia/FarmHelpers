@@ -4,6 +4,7 @@ using System.Linq;
 using Microsoft.Xna.Framework;
 using StardewModdingAPI;
 using StardewValley;
+using StardewValley.Buildings;
 using StardewValley.Objects;
 using StardewValley.Locations;
 using StardewValley.TerrainFeatures;
@@ -69,7 +70,7 @@ namespace HectorMods.FarmHelpers.Tasks
     public class GustavoTask
     {
         private enum State { Idle, Walking, WateringWait, HarvestWait, DepositWait, Break }
-        private enum Goal { None, Harvest, Water, GoDeposit }
+        private enum Goal { None, Harvest, Water, GoDeposit, FillPetBowl }
 
         private readonly IMonitor Monitor;
         private readonly ModConfig Config;
@@ -92,6 +93,9 @@ namespace HectorMods.FarmHelpers.Tasks
         private bool warnedChestFullToday;
         private double depositCooldown;
         private Point targetCrop;
+        // v0.6.0: pet water bowl(s) filled/attempted today.
+        private readonly HashSet<Building> petBowlsDoneToday = new HashSet<Building>();
+        private Building targetPetBowl;
         private Point standTile;
         private Point? lastWorkedCrop;
         private int lastRowDirectionX;
@@ -309,6 +313,8 @@ namespace HectorMods.FarmHelpers.Tasks
             this.warnedNoChestToday = false;
             this.warnedChestFullToday = false;
             this.depositCooldown = 0;
+            this.petBowlsDoneToday.Clear();
+            this.targetPetBowl = null;
             // carry is deliberately NOT cleared: harvest is never lost.
             this.lastWorkedCrop = null;
             this.lastRowDirectionX = 0;
@@ -316,8 +322,13 @@ namespace HectorMods.FarmHelpers.Tasks
 
         public int ChargeForToday()
         {
-            return this.WateredToday * this.Config.GustavoWateringPrice
-                 + this.HarvestedToday * this.Config.GustavoHarvestPrice;
+            int total = this.WateredToday * this.Config.GustavoWateringPrice
+                      + this.HarvestedToday * this.Config.GustavoHarvestPrice;
+            // v0.6.0: festival/special days pay a little more
+            // (default +50%, configurable). Sundays are normal.
+            if (total > 0 && Utility.isFestivalDay(Game1.dayOfMonth, Game1.season))
+                total += total * this.Config.FestivalPayBonusPercent / 100;
+            return total;
         }
 
         private List<Point> ScanDryCrops(GameLocation farm)
@@ -918,6 +929,13 @@ namespace HectorMods.FarmHelpers.Tasks
             if (this.CarryingCount >= 10 && this.TryDepositDue(farm, found, "full hands"))
                 return;
 
+            // v0.6.0: fill the pet's water bowl once a day, first
+            // thing (he walks there with his watering can). If the
+            // bowl cannot be reached it is marked attempted and he
+            // simply carries on with the crops.
+            if (this.TryStartPetBowl(farm))
+                return;
+
             // FIRST harvest (Héctor: "Primero cosecha y luego riega"):
             // every reachable ripe crop, nearest from where he stands
             // NOW, re-scanned after each harvest so newly ripe crops
@@ -952,6 +970,77 @@ namespace HectorMods.FarmHelpers.Tasks
             if (this.carry.Count > 0 && found == null)
                 this.WarnNoChest();
             this.rescanTimer = 5.0;
+        }
+
+        /// <summary>
+        /// v0.6.0: find a pet bowl building not yet filled today and
+        /// walk to a tile beside it. Returns false when there is no
+        /// (more) bowl to fill or none is reachable (attempted bowls
+        /// are remembered so he never loops on one).
+        /// </summary>
+        private bool TryStartPetBowl(GameLocation farm)
+        {
+            foreach (Building building in farm.buildings)
+            {
+                if (this.petBowlsDoneToday.Contains(building))
+                    continue;
+                bool isPetBowl = building.GetType().Name == "PetBowl"
+                    || building.buildingType.Value == "Pet Bowl";
+                if (!isPetBowl)
+                    continue;
+                var bowlTile = new Point(building.tileX.Value, building.tileY.Value);
+                this.targetPetBowl = building;
+                this.targetCrop = bowlTile; // face/distance checks reuse this
+                if (this.TryWalkToAdjacent(farm, bowlTile, Goal.FillPetBowl))
+                {
+                    this.Monitor.Log($"Gustavo heading to fill the pet's water bowl at {bowlTile}.", LogLevel.Info);
+                    return true;
+                }
+                this.Monitor.Log($"Gustavo: cannot reach the pet's water bowl at {bowlTile}, skipping it today.", LogLevel.Warn);
+                this.petBowlsDoneToday.Add(building);
+                this.targetPetBowl = null;
+            }
+            return false;
+        }
+
+        /// <summary>Walk to a free tile next to a destination tile (pet bowl).</summary>
+        private bool TryWalkToAdjacent(GameLocation farm, Point destinationTile, Goal goal)
+        {
+            Point origin = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
+            var distances = new Dictionary<Point, int>();
+            var parents = new Dictionary<Point, Point>();
+            this.RunDijkstra(farm, origin, distances, parents);
+            bool found = false;
+            int bestCost = int.MaxValue;
+            Point bestStand = default;
+            foreach (Point stand in new[]
+            {
+                new Point(destinationTile.X, destinationTile.Y + 1),
+                new Point(destinationTile.X + 1, destinationTile.Y + 1),
+                new Point(destinationTile.X - 1, destinationTile.Y),
+                new Point(destinationTile.X + 2, destinationTile.Y),
+                new Point(destinationTile.X, destinationTile.Y - 1),
+                new Point(destinationTile.X + 1, destinationTile.Y - 1),
+            })
+            {
+                if (distances.TryGetValue(stand, out int cost) && cost < bestCost)
+                {
+                    bestCost = cost;
+                    bestStand = stand;
+                    found = true;
+                }
+            }
+            if (!found)
+                return false;
+            this.standTile = bestStand;
+            this.goal = goal;
+            this.path.Clear();
+            foreach (Point step in this.ReconstructPath(parents, origin, bestStand))
+                this.path.Enqueue(step);
+            this.targetTimer = 0;
+            this.targetTimeout = 10.0 + this.path.Count / Math.Max(0.5, this.Config.WalkTilesPerSecond) * 2.5;
+            this.state = State.Walking;
+            return true;
         }
 
         /// <summary>Walk to a tile next to the matecito chest to deposit.</summary>
@@ -1012,6 +1101,9 @@ namespace HectorMods.FarmHelpers.Tasks
             bool targetStillValid =
                 this.goal == Goal.Harvest ? this.IsRipeCrop(farm, this.targetCrop)
                 : this.goal == Goal.Water ? this.IsDryCrop(farm, this.targetCrop)
+                : this.goal == Goal.FillPetBowl
+                    ? this.targetPetBowl != null
+                      && !this.petBowlsDoneToday.Contains(this.targetPetBowl)
                 : this.goal == Goal.GoDeposit
                     && ChestFinder.FindAnywhere(ChestFinder.MatecitoId, farm) != null;
             if (!targetStillValid)
@@ -1037,7 +1129,12 @@ namespace HectorMods.FarmHelpers.Tasks
                     return;
                 }
                 this.Monitor.Log($"Gustavo: could not reach crop {this.targetCrop} in {this.targetTimeout:0}s, skipping it today.", LogLevel.Warn);
-                if (this.goal == Goal.Harvest)
+                if (this.goal == Goal.FillPetBowl && this.targetPetBowl != null)
+                {
+                    this.petBowlsDoneToday.Add(this.targetPetBowl);
+                    this.targetPetBowl = null;
+                }
+                else if (this.goal == Goal.Harvest)
                     this.skippedHarvestToday.Add(this.targetCrop);
                 else if (this.goal == Goal.Water)
                     this.skippedWaterToday.Add(this.targetCrop);
@@ -1080,7 +1177,9 @@ namespace HectorMods.FarmHelpers.Tasks
                 // The way got blocked after the path was computed (object
                 // placed): recompute once from here, or give up for today.
                 this.Monitor.Log($"Gustavo: path blocked at {nextTile}, recomputing route.", LogLevel.Debug);
-                bool repathed = this.goal == Goal.GoDeposit
+                bool repathed = this.goal == Goal.FillPetBowl
+                    ? this.TryWalkToAdjacent(farm, this.targetCrop, Goal.FillPetBowl)
+                    : this.goal == Goal.GoDeposit
                     ? ChestFinder.FindAnywhere(ChestFinder.MatecitoId, farm) is ChestFinder.DesignatedChest foundChest
                         && foundChest.Location == farm
                         && this.TryWalkToChest(farm, foundChest.Chest)
@@ -1096,7 +1195,12 @@ namespace HectorMods.FarmHelpers.Tasks
                 if (!repathed)
                 {
                     this.Monitor.Log($"Gustavo: crop {this.targetCrop} no longer reachable, skipping it today.", LogLevel.Warn);
-                    if (this.goal == Goal.Harvest)
+                    if (this.goal == Goal.FillPetBowl && this.targetPetBowl != null)
+                    {
+                        this.petBowlsDoneToday.Add(this.targetPetBowl);
+                        this.targetPetBowl = null;
+                    }
+                    else if (this.goal == Goal.Harvest)
                         this.skippedHarvestToday.Add(this.targetCrop);
                     else if (this.goal == Goal.Water)
                         this.skippedWaterToday.Add(this.targetCrop);
@@ -1131,6 +1235,27 @@ namespace HectorMods.FarmHelpers.Tasks
             this.waitTimer -= dt;
             if (this.waitTimer > 0)
                 return;
+
+            // v0.6.0: pet bowl filled with the same tilted-can wait.
+            if (this.goal == Goal.FillPetBowl)
+            {
+                Building bowl = this.targetPetBowl;
+                this.targetPetBowl = null;
+                this.goal = Goal.None;
+                this.state = State.Idle;
+                this.rescanTimer = 0;
+                if (bowl != null)
+                {
+                    this.petBowlsDoneToday.Add(bowl);
+                    float bowlDistance = Vector2.Distance(this.Npc.Tile,
+                        new Vector2(this.targetCrop.X, this.targetCrop.Y));
+                    if (bowlDistance <= 2.5f)
+                        GameReflection.FillPetBowl(bowl, this.Monitor);
+                    else
+                        this.Monitor.Log("Gustavo: pet bowl out of reach, not filling it from a distance.", LogLevel.Warn);
+                }
+                return;
+            }
 
             // Only ever water from right next to the crop (max 1 tile away).
             float tileDistance = Vector2.Distance(this.Npc.Tile, new Vector2(this.targetCrop.X, this.targetCrop.Y));
