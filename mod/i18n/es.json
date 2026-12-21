@@ -7,9 +7,9 @@
   "gustavo.hired": "¡Genial! Mañana empiezo. Poné hoy mi matecito en un baúl y ahí te dejo la cosecha.",
   "valentina.hired": "¡Perfecto! Mañana empiezo. Poné hoy mi taco en un baúl y ahí te dejo lo de los animales.",
   "item.matecito.name": "Matecito de Gustavo",
-  "item.matecito.description": "Ponelo en un baúl: Gustavo deposita ahí la cosecha. No comestible, no vendible.",
+  "item.matecito.description": "Ítem especial de Gustavo, único: no se vende, no se come y no se puede tirar. Ponelo en un baúl y ese baúl queda designado: Gustavo deposita ahí la cosecha. Si lo movés a otro baúl, cambia el depósito.",
   "item.taco.name": "Taco de Valentina",
-  "item.taco.description": "Ponelo en un baúl: Valentina deposita ahí los productos animales. No comestible, no vendible.",
+  "item.taco.description": "Ítem especial de Valentina, único: no se vende, no se come y no se puede tirar. Ponelo en un baúl y ese baúl queda designado: Valentina deposita ahí los productos animales. Si lo movés a otro baúl, cambia el depósito.",
   "report.gustavo": "Gustavo regó {{watered}} y cosechó {{harvested}} cultivos. Cobró {{paid}}g.",
   "report.valentina": "Valentina recogió {{count}} productos animales. Cobró {{paid}}g.",
   "report.no-chest": "{{name}} no tiene baúl: poné su ítem marcador en un baúl.",
@@ -36,5 +36,14 @@
   "gustavo.paused": "Gustavo quedó en pausa. Te espera en la parada del autobús.",
   "valentina.paused": "Valentina quedó en pausa. Te espera en la parada del autobús.",
   "gustavo.fired": "Gustavo ya no trabaja en tu granja. Si cambiás de idea, está en la parada.",
-  "valentina.fired": "Valentina ya no trabaja en tu granja. Si cambiás de idea, está en la parada."
+  "valentina.fired": "Valentina ya no trabaja en tu granja. Si cambiás de idea, está en la parada.",
+  "gustavo.presentation": "Buenos días, {{title}}. Soy Gustavo, argentino, casi 35 años. Trabajo el campo desde pibe: primero cosecho y después riego, planta por planta, como se debe. Dejo todo en el baúl de mi matecito y a tu mascota le lleno el agua. De 12 a 14 paro a tomar mate, y después sigo hasta las 19. Cobro {{water}}g por riego y {{harvest}}g por cosecha, al final del día.",
+  "valentina.presentation": "Buenos días, {{title}}. Soy Valentina, mexicana, 25 años, técnica agropecuaria. Me encargo de tus animales con cariño: abro los corrales, recojo huevos, leche y lana uno por uno, los acaricio a todos —incluida tu mascota— y a las 17:30 cierro todo. Dejo los productos en el baúl de mi taco. Cobro {{price}}g por producto, al final del día.",
+  "gustavo.extra-patrona": "Buenos días patrona, un placer conocerla, se me cuida mucho!",
+  "gustavo.extra-patron": "Patrón, ¿venden yerba mate por aquí?",
+  "valentina.extra-patrona": "Patrona, qué gusto trabajar con una mujer que quiere a sus animales. ¡Así da gusto!",
+  "valentina.extra-patron": "Patrón, una pregunta… ¿por aquí venden tortillas de maíz? Es que sin tacos no rindo igual.",
+  "talk.title.male": "patrón",
+  "talk.title.female": "patrona",
+  "report.festival-bonus": " (incluye +{{percent}}% por día especial)"
 }
