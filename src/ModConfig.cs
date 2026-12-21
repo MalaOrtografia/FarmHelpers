@@ -17,6 +17,8 @@ namespace HectorMods.FarmHelpers
         public int ValentinaAnimalPrice { get; set; } = 10;
         /// <summary>Real seconds Gustavo spends on each tile (walk pause + animation). Slow on purpose.</summary>
         public double SecondsPerTile { get; set; } = 1.2;
+        /// <summary>How fast Gustavo physically walks, in tiles per real second. Character-like, never instant.</summary>
+        public double WalkTilesPerSecond { get; set; } = 2.0;
         public int LetterDay { get; set; } = 3;
     }
 }
