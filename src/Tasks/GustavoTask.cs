@@ -45,8 +45,11 @@ namespace HectorMods.FarmHelpers.Tasks
     /// as watering, and only waters dry crops when no ripe crop is
     /// reachable. The harvest itself is the vanilla Crop.harvest, so
     /// yield, quality, extra drops and regrow behaviour are exactly the
-    /// game's; the debris it spawns is captured into his carry list
-    /// instead of flying to the player. He deposits into the chest
+    /// game's; v0.3.2 captures the yield from BOTH new farm debris
+    /// and any items vanilla (or another mod) put straight into the
+    /// player's inventory during the harvest call, by diffing a
+    /// per-slot inventory snapshot taken immediately before it, so
+    /// the harvest never stays with the player. He deposits into the chest
     /// holding his matecito when carrying 10+, after the harvest phase
     /// before watering, and when no work is left; with no matecito
     /// chest nothing is lost (carry, warn once a day, end-of-shift
@@ -1180,26 +1183,46 @@ namespace HectorMods.FarmHelpers.Tasks
             }
 
             // Vanilla harvest: exact yield/quality/extra drops/regrow.
-            // It spawns the produce as debris; capture every new debris
-            // item into his carry list so nothing flies to the player
-            // or gets lost. Scythe crops (wheat, kale, fiber...) and
-            // flowers go through the same call, like Junimo harvesters.
+            // Scythe crops (wheat, kale, fiber...) and flowers go
+            // through the same call, like Junimo harvesters.
+            //
+            // v0.3.2 (Héctor's Android log: chest found, Valentina
+            // deposited fine, but Gustavo's harvests "yielded
+            // nothing" while the items reached HIM): on his setup
+            // Crop.harvest does NOT leave the yield as farm debris
+            // for us to capture -- it lands directly in the player
+            // inventory (vanilla behaviour and/or another mod's
+            // magnet/collection). So snapshot the player inventory
+            // per slot AND the farm debris immediately before the
+            // call, then diff both immediately after: every gained
+            // item is removed from the player / debris and moved to
+            // Gustavo's carry. Only the exact gained amounts are
+            // taken; what the player already had is untouched.
+            string cropDiagnostic =
+                $"indexOfHarvest={dirt.crop.indexOfHarvest.Value}, "
+                + $"whichForageCrop={dirt.crop.whichForageCrop.Value}, "
+                + $"currentPhase={dirt.crop.currentPhase.Value}, "
+                + $"fullyGrown={dirt.crop.fullyGrown.Value}, "
+                + $"dayOfCurrentPhase={dirt.crop.dayOfCurrentPhase.Value}";
+            var inventoryBefore = SnapshotPlayerInventory();
             var debrisBefore = new HashSet<Debris>(farm.debris);
             bool harvested = dirt.crop.harvest(this.targetCrop.X, this.targetCrop.Y, dirt);
             var captured = new List<Item>();
+            captured.AddRange(this.CaptureInventoryGains(inventoryBefore));
             foreach (Debris debris in farm.debris.ToList())
             {
                 if (debrisBefore.Contains(debris) || debris.item == null)
                     continue;
                 captured.Add(debris.item);
                 farm.debris.Remove(debris);
+                this.Monitor.Log($"Gustavo captured harvest yield from debris: {debris.item.Stack}x {debris.item.DisplayName} (quality {debris.item.Quality}).", LogLevel.Info);
             }
 
-            if (!harvested || captured.Count == 0)
+            if (captured.Count == 0)
             {
-                // Nothing yielded: blacklist the tile for today, no charge.
+                // Nothing yielded/captured: blacklist tile today, no charge.
                 this.skippedHarvestToday.Add(this.targetCrop);
-                this.Monitor.Log($"Gustavo: harvest at {this.targetCrop} yielded nothing (harvested={harvested}), skipping that tile today, no charge.", LogLevel.Warn);
+                this.Monitor.Log($"Gustavo: harvest at {this.targetCrop} yielded nothing captured (harvested={harvested}, {cropDiagnostic}), skipping that tile today, no charge.", LogLevel.Warn);
                 return;
             }
 
@@ -1215,6 +1238,75 @@ namespace HectorMods.FarmHelpers.Tasks
             this.Monitor.Log($"Gustavo harvested crop {this.targetCrop}: {string.Join(", ", captured.Select(i => $"{i.Stack}x {i.DisplayName}"))} ({this.HarvestedToday} tiles today, carrying {this.CarryingCount}, {this.ScanRipeCrops(farm).Count} ripe crops left).", LogLevel.Info);
             // Exactly one crop tile per wait cycle; next target (ripe
             // first, then dry) is chosen only now, from here.
+        }
+
+        /// <summary>One player-inventory slot before a harvest.</summary>
+        private sealed class InventorySlotSnapshot
+        {
+            public string QualifiedItemId;
+            public int Quality;
+            public int Stack;
+        }
+
+        private static List<InventorySlotSnapshot> SnapshotPlayerInventory()
+        {
+            var snapshot = new List<InventorySlotSnapshot>();
+            foreach (Item item in Game1.player.Items)
+            {
+                snapshot.Add(item == null
+                    ? null
+                    : new InventorySlotSnapshot
+                    {
+                        QualifiedItemId = item.QualifiedItemId,
+                        Quality = item.Quality,
+                        Stack = item.Stack
+                    });
+            }
+            return snapshot;
+        }
+
+        /// <summary>
+        /// Diff the player inventory against the pre-harvest snapshot
+        /// and move every gained item into Gustavo's hands: whole new
+        /// slots are taken as-is, stack growth in an existing slot is
+        /// split off (clone via getOne, quality preserved) leaving the
+        /// player's original stack untouched. Slots that shrank,
+        /// emptied or were replaced by a different item are left
+        /// alone -- only unambiguous gains are removed.
+        /// </summary>
+        private List<Item> CaptureInventoryGains(List<InventorySlotSnapshot> before)
+        {
+            var captured = new List<Item>();
+            var items = Game1.player.Items;
+            for (int slot = 0; slot < items.Count; slot++)
+            {
+                Item item = items[slot];
+                if (item == null || item.Stack <= 0)
+                    continue;
+                InventorySlotSnapshot previous = slot < before.Count ? before[slot] : null;
+                if (previous == null)
+                {
+                    // Brand-new slot filled by the harvest.
+                    items[slot] = null;
+                    captured.Add(item);
+                    this.Monitor.Log($"Gustavo captured harvest yield from player inventory slot {slot}: {item.Stack}x {item.DisplayName} (quality {item.Quality}).", LogLevel.Info);
+                }
+                else if (previous.QualifiedItemId == item.QualifiedItemId
+                    && previous.Quality == item.Quality
+                    && item.Stack > previous.Stack)
+                {
+                    // Yield merged into a stack the player already had:
+                    // split off exactly the gained amount.
+                    int gained = item.Stack - previous.Stack;
+                    Item split = item.getOne();
+                    split.Stack = gained;
+                    split.Quality = item.Quality;
+                    item.Stack = previous.Stack;
+                    captured.Add(split);
+                    this.Monitor.Log($"Gustavo captured harvest yield from player inventory slot {slot} (merged stack): {gained}x {split.DisplayName} (quality {split.Quality}), player's stack restored to {previous.Stack}.", LogLevel.Info);
+                }
+            }
+            return captured;
         }
 
         private void UpdateDepositWait(GameLocation farm, double dt)
