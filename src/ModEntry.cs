@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using StardewModdingAPI;
@@ -34,6 +35,16 @@ namespace HectorMods.FarmHelpers
         private double pendingQuestionTimer;
         private double waitingEnsureTimer;
         private int waitingIndicatorCounter;
+        // v0.6.0 daily dialogue flow: touches per helper per player
+        // today (1st = presentation, 2nd = gendered extra line,
+        // 3rd+ = pause/fire menu). Key: "<helper>|<player id>".
+        private readonly Dictionary<string, int> talkCountToday = new Dictionary<string, int>();
+        private int talkCountDay = -1;
+        // v0.6.0 marker delivery presentation: item + message to
+        // hold up over the player's head once no menu/dialogue is
+        // open (the hire dialogue itself comes first).
+        private readonly Queue<(Item Item, string Message)> pendingHoldUps =
+            new Queue<(Item Item, string Message)>();
 
         public override void Entry(IModHelper helper)
         {
@@ -82,12 +93,17 @@ namespace HectorMods.FarmHelpers
                         Name = ChestFinder.MatecitoId,
                         DisplayName = this.Helper.Translation.Get("item.matecito.name"),
                         Description = this.Helper.Translation.Get("item.matecito.description"),
-                        Type = "Basic",
-                        Category = -20, // junk/misc: not a gift, not food
-                        Price = 0,
+                        // v0.6.0 (Héctor: "que no sean basura"):
+                        // quest-type special item, not junk.
+                        Type = "Quest",
+                        Category = -20,
+                        Price = 0, // unsellable
                         Texture = "Mods/HectorMods.FarmHelpers/Objects",
                         SpriteIndex = 0,
                         Edibility = -300, // inedible
+                        CanBeGivenAsGift = false,
+                        CanBeTrashed = false,
+                        ExcludeFromRandomSale = true,
                         ExcludeFromShippingCollection = true,
                         ContextTags = new List<string> { "hectormods_marker" }
                     };
@@ -96,12 +112,15 @@ namespace HectorMods.FarmHelpers
                         Name = ChestFinder.TacoId,
                         DisplayName = this.Helper.Translation.Get("item.taco.name"),
                         Description = this.Helper.Translation.Get("item.taco.description"),
-                        Type = "Basic",
+                        Type = "Quest",
                         Category = -20,
                         Price = 0,
                         Texture = "Mods/HectorMods.FarmHelpers/Objects",
                         SpriteIndex = 1,
                         Edibility = -300,
+                        CanBeGivenAsGift = false,
+                        CanBeTrashed = false,
+                        ExcludeFromRandomSale = true,
                         ExcludeFromShippingCollection = true,
                         ContextTags = new List<string> { "hectormods_marker" }
                     };
@@ -125,6 +144,9 @@ namespace HectorMods.FarmHelpers
             this.gustavoWaiting = null;
             this.valentinaWaiting = null;
             this.pendingQuestionHelper = null;
+            this.talkCountToday.Clear();
+            this.talkCountDay = -1;
+            this.pendingHoldUps.Clear();
         }
 
 
@@ -223,25 +245,76 @@ namespace HectorMods.FarmHelpers
                 return false;
             }
             markGiven();
-            Game1.addHUDMessage(new HUDMessage(this.Helper.Translation.Get(messageKey)));
-            this.Monitor.Log($"Gave marker item {itemId} to the player.", LogLevel.Info);
+            // v0.6.0 (Héctor): the acquisition notice must SHOW the
+            // item image. This HUDMessage form is the vanilla
+            // item-pickup one: icon + "+1 <name>".
+            Game1.addHUDMessage(new HUDMessage(marker.Name, 1, true, Color.White, marker));
+            // And the player holds it up with both hands like an
+            // achievement, with the explanation as its message.
+            // Queued: on hire the dialogue box is still open, so it
+            // plays as soon as the player is free again. If the
+            // inventory had been full we never reach here and the
+            // retry delivers (and presents) it later instead.
+            this.pendingHoldUps.Enqueue((marker, this.Helper.Translation.Get(messageKey)));
+            this.Monitor.Log($"Gave marker item {itemId} to the player (icon notice + hold-up queued).", LogLevel.Info);
             return true;
         }
 
-        private bool IsWorkDay()
+        /// <summary>
+        /// v0.6.0: play queued marker hold-ups when the player is
+        /// free (no dialogue/menu). Uses the game's own
+        /// hold-up-then-message animation (both hands over the
+        /// head, item shown, then the explanation message) via
+        /// reflection so a signature difference can never break
+        /// compilation; falls back to a plain HUD message.
+        /// </summary>
+        private void UpdatePendingHoldUps()
         {
-            if (!this.Config.WorkSunday && SDate.Now().DayOfWeek == DayOfWeek.Sunday)
-                return false;
-            if (!this.Config.WorkFestivals
-                && Utility.isFestivalDay(Game1.dayOfMonth, Game1.season))
-                return false;
-            return true;
+            if (this.pendingHoldUps.Count == 0 || !Context.IsPlayerFree || Game1.player == null)
+                return;
+            var (item, message) = this.pendingHoldUps.Dequeue();
+            try
+            {
+                MethodInfo method = typeof(Farmer).GetMethod("holdUpItemThenMessage",
+                    BindingFlags.Public | BindingFlags.Instance);
+                if (method != null)
+                {
+                    var parameters = method.GetParameters();
+                    object[] args = parameters.Length >= 3
+                        ? new object[] { item, message, true }
+                        : new object[] { item, message };
+                    method.Invoke(Game1.player, args);
+                    this.Monitor.Log($"Player holds up {item.DisplayName} like an achievement.", LogLevel.Info);
+                    return;
+                }
+                this.Monitor.Log("Farmer.holdUpItemThenMessage not found; showing marker message as HUD instead.", LogLevel.Warn);
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"Hold-up animation failed ({ex.GetType().Name}: {ex.Message}); showing marker message as HUD instead.", LogLevel.Warn);
+            }
+            Game1.addHUDMessage(new HUDMessage(message));
         }
+
+        /// <summary>
+        /// v0.6.0 (Héctor): helpers work EVERY day, Sundays and
+        /// festival/special days included. Festival days simply pay
+        /// FestivalPayBonusPercent more (see ChargeForToday in each
+        /// task); Sundays are normal pay. The legacy
+        /// WorkSunday/WorkFestivals config fields no longer gate
+        /// anything, so an old config.json cannot undo this.
+        /// </summary>
+        private bool IsWorkDay() => true;
+
+        private bool IsFestivalDay()
+            => Utility.isFestivalDay(Game1.dayOfMonth, Game1.season);
 
         private void OnDayStarted(object sender, DayStartedEventArgs e)
         {
             this.Gustavo.ResetDay();
             this.Valentina.ResetDay();
+            this.talkCountToday.Clear();
+            this.talkCountDay = (int)Game1.stats.DaysPlayed;
             // v0.5.0 (Héctor's correction): the letter arrives the
             // first morning with the mod installed (6:00 mailbox),
             // and they already wait at the bus stop that same day.
@@ -262,8 +335,8 @@ namespace HectorMods.FarmHelpers
         private bool ShouldBePresent(int startTime, int endTime, bool hired, bool paused, int startDay)
         {
             // Hired helpers start work the NEXT day (startDay =
-            // DaysPlayed at hire + 1); IsWorkDay then pushes a
-            // Sunday/festival start to the next workday by itself.
+            // DaysPlayed at hire + 1); they work every day since v0.6.0, so a
+            // Sunday/festival start day is a normal work day.
             bool started = (int)Game1.stats.DaysPlayed >= startDay;
             return this.IsWorkDay()
                 && Game1.timeOfDay >= startTime
@@ -289,6 +362,7 @@ namespace HectorMods.FarmHelpers
                 this.TryGiveMarkers();
             }
             this.UpdatePendingQuestion(Game1.currentGameTime);
+            this.UpdatePendingHoldUps();
 
             GameLocation farm = Game1.getFarm();
 
@@ -371,6 +445,12 @@ namespace HectorMods.FarmHelpers
             this.Valentina.EndOfShift(Game1.getFarm());
             int gustavoPay = this.Gustavo.ChargeForToday();
             int valentinaPay = this.Valentina.ChargeForToday();
+            // v0.6.0: festival/special-day bonus is already included
+            // in ChargeForToday; say so in the report.
+            string bonusNote = this.IsFestivalDay() && this.Config.FestivalPayBonusPercent != 0
+                ? this.Helper.Translation.Get("report.festival-bonus",
+                    new { percent = this.Config.FestivalPayBonusPercent })
+                : "";
             if (gustavoPay > 0)
             {
                 Game1.player.Money = Math.Max(0, Game1.player.Money - gustavoPay);
@@ -379,7 +459,7 @@ namespace HectorMods.FarmHelpers
                     watered = this.Gustavo.WateredToday,
                     harvested = this.Gustavo.HarvestedToday,
                     paid = gustavoPay
-                })));
+                }) + bonusNote));
             }
             if (valentinaPay > 0)
             {
@@ -388,7 +468,7 @@ namespace HectorMods.FarmHelpers
                 {
                     count = this.Valentina.CollectedToday,
                     paid = valentinaPay
-                })));
+                }) + bonusNote));
             }
             this.Gustavo.Despawn();
             this.Valentina.Despawn("day ended");
@@ -450,8 +530,8 @@ namespace HectorMods.FarmHelpers
             int startTime, int endTime, Vector2 tile)
         {
             // Wait at the stop while unhired, paused, or hired but
-            // not started yet (hire day: work begins tomorrow /
-            // next workday, so they stay at the stop that day).
+            // not started yet (hire day: work begins tomorrow,
+            // so they stay at the stop that day).
             bool notStarted = hired && (int)Game1.stats.DaysPlayed < startDay;
             bool shouldWait = !this.Config.PrototypeMode
                 && this.MeetingReached()
@@ -494,7 +574,7 @@ namespace HectorMods.FarmHelpers
                 waiting = this.CreateHelperNpc(name, busStop, tile);
                 waiting.faceDirection(2);
                 busStop.addCharacter(waiting);
-                this.Monitor.Log($"{name} waiting at the bus stop tile {tile} ({(paused ? "paused" : hired ? "hired, starts next workday" : "not hired yet")}).", LogLevel.Info);
+                this.Monitor.Log($"{name} waiting at the bus stop tile {tile} ({(paused ? "paused" : hired ? "hired, starts tomorrow" : "not hired yet")}).", LogLevel.Info);
             }
             else if (Vector2.Distance(waiting.Tile, tile) > 2f)
             {
@@ -578,6 +658,33 @@ namespace HectorMods.FarmHelpers
             // a tool or open its own interaction on the same press.
             this.Helper.Input.Suppress(e.Button);
             npc.faceDirection(this.DirectionToward(npc.Tile, Game1.player.Tile));
+
+            // v0.6.0 daily dialogue flow for hired helpers who have
+            // started work (working or paused; prototype counts as
+            // working): 1st touch today = full presentation, 2nd
+            // touch = gendered extra line only, later touches = the
+            // existing pause/resume/fire/nothing menu. Counted per
+            // helper AND per player, so in multiplayer each farmer
+            // gets their own presentation, greeted as patrón or
+            // patrona according to THAT farmer's gender. Unhired
+            // and hired-but-not-started helpers keep the hiring /
+            // pending dialogue + menu exactly as before.
+            if (this.IsStartedHelper(name))
+            {
+                int touch = this.RegisterTalkTouch(name);
+                if (touch == 1 || touch == 2)
+                {
+                    string text = touch == 1
+                        ? this.PresentationText(name)
+                        : this.ExtraLineText(name);
+                    var talk = new Dialogue(npc, null, text);
+                    npc.CurrentDialogue.Push(talk);
+                    Game1.drawDialogue(npc);
+                    this.Monitor.Log($"{name}: daily dialogue touch #{touch} for player {Game1.player.Name} ({(Game1.player.IsMale ? "patrón" : "patrona")}).", LogLevel.Info);
+                    return; // no menu on the presentation / extra line
+                }
+            }
+
             string introKey = this.TalkIntroKey(name);
             string intro = name == "Gustavo"
                 ? this.Helper.Translation.Get(introKey, new
@@ -592,6 +699,57 @@ namespace HectorMods.FarmHelpers
             this.pendingQuestionHelper = name;
             this.pendingQuestionMenuSeen = false;
             this.pendingQuestionTimer = 0;
+        }
+
+        /// <summary>Hired and already started (working or paused), or prototype mode.</summary>
+        private bool IsStartedHelper(string name)
+        {
+            if (this.Config.PrototypeMode)
+                return true;
+            bool hired = name == "Gustavo" ? this.State.GustavoHired : this.State.ValentinaHired;
+            int startDay = name == "Gustavo" ? this.State.GustavoStartDay : this.State.ValentinaStartDay;
+            return hired && (int)Game1.stats.DaysPlayed >= startDay;
+        }
+
+        private int RegisterTalkTouch(string name)
+        {
+            int today = (int)Game1.stats.DaysPlayed;
+            if (this.talkCountDay != today)
+            {
+                this.talkCountToday.Clear();
+                this.talkCountDay = today;
+            }
+            string key = name + "|" + Game1.player.UniqueMultiplayerID;
+            this.talkCountToday.TryGetValue(key, out int count);
+            count++;
+            this.talkCountToday[key] = count;
+            return count;
+        }
+
+        private string PatronTitle()
+            => this.Helper.Translation.Get(Game1.player.IsMale ? "talk.title.male" : "talk.title.female");
+
+        private string PresentationText(string name)
+        {
+            string title = this.PatronTitle();
+            return name == "Gustavo"
+                ? this.Helper.Translation.Get("gustavo.presentation", new
+                {
+                    title,
+                    water = this.Config.GustavoWateringPrice,
+                    harvest = this.Config.GustavoHarvestPrice
+                })
+                : this.Helper.Translation.Get("valentina.presentation", new
+                {
+                    title,
+                    price = this.Config.ValentinaAnimalPrice
+                });
+        }
+
+        private string ExtraLineText(string name)
+        {
+            string suffix = Game1.player.IsMale ? "extra-patron" : "extra-patrona";
+            return this.Helper.Translation.Get(name.ToLowerInvariant() + "." + suffix);
         }
 
         private string TalkIntroKey(string name)
@@ -667,8 +825,8 @@ namespace HectorMods.FarmHelpers
             {
                 case "hire":
                 {
-                    // Work begins tomorrow (next workday if that is
-                    // Sunday/festival: ShouldBePresent gates it).
+                    // Work begins tomorrow, even if tomorrow is a
+                    // Sunday or a festival (v0.6.0: every day).
                     // Marker is given now so the player can set up
                     // the chest today; if a prototype marker already
                     // exists anywhere, no second one is delivered.
@@ -678,7 +836,7 @@ namespace HectorMods.FarmHelpers
                     this.SaveState();
                     this.TryGiveMarkers(); // marker on hire only; retries if inventory full
                     this.ShowHelperDialogue(name, prefix + ".hired");
-                    this.Monitor.Log($"{name} hired at the bus stop; starts work next workday (startDay={startDay}), not today.", LogLevel.Info);
+                    this.Monitor.Log($"{name} hired at the bus stop; starts work tomorrow (startDay={startDay}), not today.", LogLevel.Info);
                     break;
                 }
                 case "resume":
