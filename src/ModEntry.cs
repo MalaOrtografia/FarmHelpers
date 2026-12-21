@@ -40,6 +40,22 @@ namespace HectorMods.FarmHelpers
             {
                 e.LoadFromModFile<Texture2D>("assets/objects.png", AssetLoadPriority.Medium);
             }
+            else if (e.NameWithoutLocale.IsEquivalentTo("Characters/Gustavo"))
+            {
+                e.LoadFromModFile<Texture2D>("assets/gustavo.png", AssetLoadPriority.Medium);
+            }
+            else if (e.NameWithoutLocale.IsEquivalentTo("Characters/Valentina"))
+            {
+                e.LoadFromModFile<Texture2D>("assets/valentina.png", AssetLoadPriority.Medium);
+            }
+            else if (e.NameWithoutLocale.IsEquivalentTo("Portraits/Gustavo"))
+            {
+                e.LoadFromModFile<Texture2D>("assets/gustavo_portrait.png", AssetLoadPriority.Medium);
+            }
+            else if (e.NameWithoutLocale.IsEquivalentTo("Portraits/Valentina"))
+            {
+                e.LoadFromModFile<Texture2D>("assets/valentina_portrait.png", AssetLoadPriority.Medium);
+            }
             else if (e.NameWithoutLocale.IsEquivalentTo("Data/Objects"))
             {
                 e.Edit(asset =>
@@ -97,7 +113,7 @@ namespace HectorMods.FarmHelpers
             if (!this.Config.WorkSunday && SDate.Now().DayOfWeek == DayOfWeek.Sunday)
                 return false;
             if (!this.Config.WorkFestivals
-                && Utility.isFestivalDay(Game1.dayOfMonth, Game1.currentSeason))
+                && Utility.isFestivalDay(Game1.dayOfMonth, Game1.season))
                 return false;
             return true;
         }
@@ -136,7 +152,7 @@ namespace HectorMods.FarmHelpers
             if (gustavoShouldWork && !this.GustavoSpawnedToday)
             {
                 GameLocation farm = Game1.getFarm();
-                NPC npc = this.CreateHelperNpc("Gustavo", "assets/gustavo.png", "assets/gustavo_portrait.png", farm);
+                NPC npc = this.CreateHelperNpc("Gustavo", farm);
                 this.Gustavo.Spawn(farm, npc);
                 this.GustavoSpawnedToday = true;
             }
@@ -150,11 +166,12 @@ namespace HectorMods.FarmHelpers
                 this.Gustavo.Update(Game1.currentGameTime);
         }
 
-        private NPC CreateHelperNpc(string name, string spritePath, string portraitPath, GameLocation location)
+        private NPC CreateHelperNpc(string name, GameLocation location)
         {
-            Texture2D spriteTexture = this.Helper.ModContent.Load<Texture2D>(spritePath);
-            Texture2D portrait = this.Helper.ModContent.Load<Texture2D>(portraitPath);
-            var sprite = new AnimatedSprite(spriteTexture, 0, 16, 32);
+            // AnimatedSprite takes the asset name in 1.6; the texture itself is
+            // provided through OnAssetRequested (Characters/<name>).
+            Texture2D portrait = this.Helper.GameContent.Load<Texture2D>($"Portraits/{name}");
+            var sprite = new AnimatedSprite($"Characters/{name}", 0, 16, 32);
             // spawn at the farmhouse door area; phase 2: walk in from the bus stop path
             Vector2 tile = new Vector2(64, 15);
             var npc = new NPC(sprite, tile * Game1.tileSize, location.Name, 2, name, false, portrait);
