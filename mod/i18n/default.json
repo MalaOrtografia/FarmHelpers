@@ -7,9 +7,9 @@
   "gustavo.hired": "Great! I start tomorrow. Put my matecito in a chest today and I will leave the harvest there.",
   "valentina.hired": "Perfect! I start tomorrow. Put my taco in a chest today and I will leave the animal products there.",
   "item.matecito.name": "Gustavo's Matecito",
-  "item.matecito.description": "Put it in a chest: Gustavo will deposit the harvest there. Not edible, not for sale.",
+  "item.matecito.description": "Gustavo's special, one-of-a-kind item: it cannot be sold, eaten or trashed. Put it in a chest and that chest is designated: Gustavo deposits the harvest there. Move it to another chest to change the deposit.",
   "item.taco.name": "Valentina's Taco",
-  "item.taco.description": "Put it in a chest: Valentina will deposit animal products there. Not edible, not for sale.",
+  "item.taco.description": "Valentina's special, one-of-a-kind item: it cannot be sold, eaten or trashed. Put it in a chest and that chest is designated: Valentina deposits animal products there. Move it to another chest to change the deposit.",
   "report.gustavo": "Gustavo watered {{watered}} and harvested {{harvested}} crops. Paid {{paid}}g.",
   "report.valentina": "Valentina collected {{count}} animal products. Paid {{paid}}g.",
   "report.no-chest": "{{name}} has no chest: put the marker item in a chest.",
@@ -36,5 +36,14 @@
   "gustavo.paused": "Gustavo is paused. He waits at the bus stop.",
   "valentina.paused": "Valentina is paused. She waits at the bus stop.",
   "gustavo.fired": "Gustavo no longer works on your farm. If you change your mind, he is at the bus stop.",
-  "valentina.fired": "Valentina no longer works on your farm. If you change your mind, she is at the bus stop."
+  "valentina.fired": "Valentina no longer works on your farm. If you change your mind, she is at the bus stop.",
+  "gustavo.presentation": "Good morning, {{title}}. I am Gustavo, Argentine, almost 35 years old. I have worked the fields since I was a kid: first I harvest, then I water, plant by plant, as it should be. I leave everything in my matecito chest and I fill your pet's water bowl. From 12 to 14 I stop for mate, then I keep going until 19:00. I charge {{water}}g per watering and {{harvest}}g per harvest, at the end of the day.",
+  "valentina.presentation": "Good morning, {{title}}. I am Valentina, Mexican, 25 years old, an agricultural technician. I look after your animals with love: I open the pens, collect eggs, milk and wool one by one, pet them all —including your pet— and at 17:30 I close everything. I leave the products in my taco chest. I charge {{price}}g per product, at the end of the day.",
+  "gustavo.extra-patrona": "Good morning, boss. A pleasure to meet you — take good care of yourself!",
+  "gustavo.extra-patron": "Boss, do they sell yerba mate around here?",
+  "valentina.extra-patrona": "Boss, what a pleasure to work for a woman who loves her animals. That is how it should be!",
+  "valentina.extra-patron": "Boss, one question… do they sell corn tortillas around here? Without tacos I just do not perform the same.",
+  "talk.title.male": "boss",
+  "talk.title.female": "boss",
+  "report.festival-bonus": " (includes +{{percent}}% special-day bonus)"
 }
