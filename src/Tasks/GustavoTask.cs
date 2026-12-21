@@ -1238,17 +1238,14 @@ namespace HectorMods.FarmHelpers.Tasks
             // unless the player was already busy before (holding an
             // item, eating, mid tool swing: canMove false), in
             // which case we leave them completely alone.
-            Item tempItemBefore = null;
             int facingBefore = 2;
             int frameBefore = -1;
             bool playerBusyBefore = true;
             try
             {
-                tempItemBefore = Game1.player.temporaryItem;
                 facingBefore = Game1.player.FacingDirection;
                 frameBefore = Game1.player.Sprite.CurrentFrame;
-                playerBusyBefore = tempItemBefore != null
-                    || Game1.player.isEating
+                playerBusyBefore = Game1.player.isEating
                     || !Game1.player.canMove;
             }
             catch { playerBusyBefore = true; }
@@ -1280,7 +1277,7 @@ namespace HectorMods.FarmHelpers.Tasks
                 fullyGrownBefore, dayOfPhaseBefore);
             this.harvestedTodayTiles.Add(this.targetCrop);
             this.SuppressCapturedPickupHud(hudBefore, captured);
-            this.SuppressPlayerHoldCelebration(captured, tempItemBefore,
+            this.SuppressPlayerHoldCelebration(captured,
                 facingBefore, frameBefore, playerBusyBefore);
             this.carry.AddRange(captured);
             this.HarvestedToday++;
@@ -1398,27 +1395,21 @@ namespace HectorMods.FarmHelpers.Tasks
         /// animation; a busy player is never touched.
         /// </summary>
         private void SuppressPlayerHoldCelebration(List<Item> captured,
-            Item tempItemBefore, int facingBefore, int frameBefore,
+            int facingBefore, int frameBefore,
             bool playerBusyBefore)
         {
             try
             {
                 if (playerBusyBefore || Game1.player == null)
                     return;
-                Item tempAfter = Game1.player.temporaryItem;
-                bool holdsCaptured = tempAfter != null
-                    && tempItemBefore == null
-                    && captured.Any(i =>
-                        i.QualifiedItemId == tempAfter.QualifiedItemId);
                 bool poseChanged = !Game1.player.canMove
                     && (Game1.player.FacingDirection != facingBefore
                         || Game1.player.Sprite.CurrentFrame != frameBefore);
-                if (!holdsCaptured && !poseChanged)
+                if (!poseChanged)
                     return;
-                Game1.player.temporaryItem = null;
                 Game1.player.completelyStopAnimatingOrDoingAction();
                 Game1.player.faceDirection(facingBefore);
-                this.Monitor.Log($"Gustavo: cancelled player hold-item celebration for captured harvest (held '{tempAfter?.DisplayName ?? "none"}', facing restored to {facingBefore}).", LogLevel.Debug);
+                this.Monitor.Log($"Gustavo: cancelled player hold-item celebration for captured harvest (facing restored to {facingBefore}).", LogLevel.Debug);
             }
             catch (Exception ex)
             {
