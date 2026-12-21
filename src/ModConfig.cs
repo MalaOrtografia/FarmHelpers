@@ -28,6 +28,6 @@ namespace HectorMods.FarmHelpers
         public double SecondsPerTile { get; set; } = 1.2;
         /// <summary>How fast helpers physically walk, in tiles per real second. Character-like, never instant.</summary>
         public double WalkTilesPerSecond { get; set; } = 2.0;
-        public int LetterDay { get; set; } = 3;
+        // LetterDay removed in v0.5.0: the hiring letter arrives the first morning with the mod installed.
     }
 }
