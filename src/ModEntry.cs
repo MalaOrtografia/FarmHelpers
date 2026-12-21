@@ -181,8 +181,8 @@ namespace HectorMods.FarmHelpers
             int misses = itemId == ChestFinder.MatecitoId
                 ? ++this.matecitoScanMisses
                 : ++this.tacoScanMisses;
-            int farmObjects = farm?.objects?.Count ?? -1;
-            int locations = Game1.locations?.Count ?? -1;
+            int farmObjects = farm == null || farm.objects == null ? -1 : farm.objects.Count;
+            int locations = Game1.locations == null ? -1 : Game1.locations.Count;
             this.Monitor.Log($"Marker scan for {itemId}: not in inventory ({Game1.player.Items.Count} slots) nor any chest; farm objects={farmObjects}, locations={locations}, miss #{misses}, scan elapsed~{this.markerScanElapsed:0}s.", LogLevel.Info);
             if (misses < 3 || farmObjects <= 0 || locations <= 0)
             {
