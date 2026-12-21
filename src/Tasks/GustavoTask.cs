@@ -1306,7 +1306,7 @@ namespace HectorMods.FarmHelpers.Tasks
                     return;
                 }
                 int regrow = 0;
-                try { regrow = crop.regrowAfterHarvest.Value; } catch { regrow = 0; }
+                try { regrow = crop.GetData()?.RegrowDays ?? 0; } catch { regrow = 0; }
                 if (regrow > 0)
                 {
                     crop.fullyGrown.Value = true;
