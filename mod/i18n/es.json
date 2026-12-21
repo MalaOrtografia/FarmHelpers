@@ -12,5 +12,7 @@
   "item.taco.description": "Ponelo en un baúl: Valentina deposita ahí los productos animales. No comestible, no vendible.",
   "report.gustavo": "Gustavo regó {{watered}} y cosechó {{harvested}} cultivos. Cobró {{paid}}g.",
   "report.valentina": "Valentina recogió {{count}} productos animales. Cobró {{paid}}g.",
-  "report.no-chest": "{{name}} no tiene baúl: poné su ítem marcador en un baúl."
+  "report.no-chest": "{{name}} no tiene baúl: poné su ítem marcador en un baúl.",
+  "marker.matecito.received": "Recibiste el Matecito de Gustavo: ponelo en un baúl y Gustavo deposita ahí la cosecha.",
+  "marker.taco.received": "Recibiste el Taco de Valentina: ponelo en un baúl y Valentina deposita ahí los productos animales."
 }

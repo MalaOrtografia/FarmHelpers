@@ -12,5 +12,7 @@
   "item.taco.description": "Put it in a chest: Valentina will deposit animal products there. Not edible, not for sale.",
   "report.gustavo": "Gustavo watered {{watered}} and harvested {{harvested}} crops. Paid {{paid}}g.",
   "report.valentina": "Valentina collected {{count}} animal products. Paid {{paid}}g.",
-  "report.no-chest": "{{name}} has no chest: put the marker item in a chest."
+  "report.no-chest": "{{name}} has no chest: put the marker item in a chest.",
+  "marker.matecito.received": "You received Gustavo's Matecito: put it in a chest and Gustavo will deposit the harvest there.",
+  "marker.taco.received": "You received Valentina's Taco: put it in a chest and Valentina will deposit animal products there."
 }
