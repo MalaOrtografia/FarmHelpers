@@ -1226,6 +1226,32 @@ namespace HectorMods.FarmHelpers.Tasks
             int dayOfPhaseBefore = cropBefore.dayOfCurrentPhase.Value;
             var hudBefore = new List<HUDMessage>();
             try { hudBefore.AddRange(Game1.hudMessages); } catch { }
+            // v0.3.4: snapshot player animation state. Vanilla
+            // Crop.harvest adds the yield to the PLAYER and triggers
+            // the hold-item celebration (arms up, facing camera),
+            // even though we capture the item back the same tick and
+            // suppress the HUD. Hector's video: items no longer
+            // reach him, but his character still celebrates. Any
+            // change to this state during the synchronous harvest
+            // call is harvest-caused (player input is not processed
+            // mid-call), so it can be safely reverted afterwards --
+            // unless the player was already busy before (holding an
+            // item, eating, mid tool swing: canMove false), in
+            // which case we leave them completely alone.
+            Item tempItemBefore = null;
+            int facingBefore = 2;
+            int frameBefore = -1;
+            bool playerBusyBefore = true;
+            try
+            {
+                tempItemBefore = Game1.player.temporaryItem;
+                facingBefore = Game1.player.FacingDirection;
+                frameBefore = Game1.player.Sprite.CurrentFrame;
+                playerBusyBefore = tempItemBefore != null
+                    || Game1.player.isEating
+                    || !Game1.player.canMove;
+            }
+            catch { playerBusyBefore = true; }
             bool harvested = dirt.crop.harvest(this.targetCrop.X, this.targetCrop.Y, dirt);
             var captured = new List<Item>();
             captured.AddRange(this.CaptureInventoryGains(inventoryBefore));
@@ -1254,6 +1280,8 @@ namespace HectorMods.FarmHelpers.Tasks
                 fullyGrownBefore, dayOfPhaseBefore);
             this.harvestedTodayTiles.Add(this.targetCrop);
             this.SuppressCapturedPickupHud(hudBefore, captured);
+            this.SuppressPlayerHoldCelebration(captured, tempItemBefore,
+                facingBefore, frameBefore, playerBusyBefore);
             this.carry.AddRange(captured);
             this.HarvestedToday++;
             if (this.lastWorkedCrop != null && this.lastWorkedCrop.Value.Y == this.targetCrop.Y)
@@ -1354,6 +1382,47 @@ namespace HectorMods.FarmHelpers.Tasks
             catch (Exception ex)
             {
                 this.Monitor.Log($"Gustavo: could not suppress pickup HUD ({ex.GetType().Name}: {ex.Message}).", LogLevel.Debug);
+            }
+        }
+
+
+        /// <summary>
+        /// v0.3.4: cancel the player's hold-item celebration that
+        /// vanilla Crop.harvest triggers when the yield passes
+        /// through the player inventory on its way to Gustavo's
+        /// carry. Only acts when the player was idle before the
+        /// harvest (not holding/eating/tool-swinging) and the
+        /// harvest visibly changed their state: temporaryItem now
+        /// holds a captured item, or facing/frame changed while
+        /// movement got locked. Restores facing and stops the
+        /// animation; a busy player is never touched.
+        /// </summary>
+        private void SuppressPlayerHoldCelebration(List<Item> captured,
+            Item tempItemBefore, int facingBefore, int frameBefore,
+            bool playerBusyBefore)
+        {
+            try
+            {
+                if (playerBusyBefore || Game1.player == null)
+                    return;
+                Item tempAfter = Game1.player.temporaryItem;
+                bool holdsCaptured = tempAfter != null
+                    && tempItemBefore == null
+                    && captured.Any(i =>
+                        i.QualifiedItemId == tempAfter.QualifiedItemId);
+                bool poseChanged = !Game1.player.canMove
+                    && (Game1.player.FacingDirection != facingBefore
+                        || Game1.player.Sprite.CurrentFrame != frameBefore);
+                if (!holdsCaptured && !poseChanged)
+                    return;
+                Game1.player.temporaryItem = null;
+                Game1.player.completelyStopAnimatingOrDoingAction();
+                Game1.player.faceDirection(facingBefore);
+                this.Monitor.Log($"Gustavo: cancelled player hold-item celebration for captured harvest (held '{tempAfter?.DisplayName ?? "none"}', facing restored to {facingBefore}).", LogLevel.Debug);
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"Gustavo: could not suppress player hold celebration ({ex.GetType().Name}: {ex.Message}).", LogLevel.Debug);
             }
         }
 
