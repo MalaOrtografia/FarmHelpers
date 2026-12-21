@@ -1,0 +1,42 @@
+name: Build Farm Helpers
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout mod
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 6
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "6.0.x"
+
+      - name: Get Stardew Valley reference assemblies
+        uses: actions/checkout@v4
+        with:
+          repository: StardewModders/mod-reference-assemblies
+          ref: SDV1.6.15-SMAPI4.4.0
+          path: reference-assemblies
+
+      - name: Build Release
+        run: dotnet build src/HectorMods.FarmHelpers.csproj -c Release -p:GamePath="$GITHUB_WORKSPACE/reference-assemblies"
+
+      - name: Package installable mod folder
+        run: |
+          set -e
+          mkdir -p "package/Farm Helpers - Gustavo and Valentina"
+          cp src/bin/Release/net6.0/HectorMods.FarmHelpers.dll "package/Farm Helpers - Gustavo and Valentina/"
+          cp mod/manifest.json mod/config.json "package/Farm Helpers - Gustavo and Valentina/"
+          cp -r mod/i18n mod/assets "package/Farm Helpers - Gustavo and Valentina/"
+          cd package && zip -r ../FarmHelpers-0.1.0.zip "Farm Helpers - Gustavo and Valentina"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FarmHelpers-0.1.0
+          path: FarmHelpers-0.1.0.zip
