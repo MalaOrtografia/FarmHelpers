@@ -5,6 +5,7 @@ using Microsoft.Xna.Framework;
 using StardewModdingAPI;
 using StardewValley;
 using StardewValley.Buildings;
+using StardewValley.Characters;
 using StardewValley.Objects;
 using StardewValley.Locations;
 using StardewValley.TerrainFeatures;
@@ -51,8 +52,8 @@ namespace HectorMods.FarmHelpers.Tasks
     /// </summary>
     public class ValentinaTask
     {
-        private enum State { Idle, Walking, CollectWait, DepositWait, Break }
-        private enum Goal { None, Collect, EnterBuilding, ExitBuilding, GoDeposit }
+        private enum State { Idle, Walking, CollectWait, DepositWait, Break, PetWait, DoorWait }
+        private enum Goal { None, Collect, EnterBuilding, ExitBuilding, GoDeposit, PetAnimal, OpenDoor, CloseDoor }
 
         private sealed class WorkTarget
         {
@@ -60,6 +61,7 @@ namespace HectorMods.FarmHelpers.Tasks
             public Building Building; // null = outdoors on the farm
             public Point Tile;
             public FarmAnimal Animal; // set for milk/wool, null for ground products
+            public Pet Pet; // v0.6.0: set when the target is the player's pet
             public StardewValley.Object GroundObject; // set for ground products, null for animals
             public string Key;
         }
@@ -80,6 +82,12 @@ namespace HectorMods.FarmHelpers.Tasks
         private readonly Queue<Point> path = new Queue<Point>();
         private readonly List<Item> carry = new List<Item>();
         private readonly HashSet<string> skippedToday = new HashSet<string>();
+        // v0.6.0: animals/pets already petted (or given up on) today,
+        // and animal-door open/close attempts already done today.
+        private readonly HashSet<string> pettedToday = new HashSet<string>();
+        private readonly HashSet<string> doorAttemptedToday = new HashSet<string>();
+        private Building pendingDoor;
+        private bool pendingDoorOpen;
 
         private State state = State.Idle;
         private Goal goal = Goal.None;
@@ -162,13 +170,24 @@ namespace HectorMods.FarmHelpers.Tasks
         {
             this.CollectedToday = 0;
             this.skippedToday.Clear();
+            this.pettedToday.Clear();
+            this.doorAttemptedToday.Clear();
+            this.pendingDoor = null;
             this.warnedNoChestToday = false;
             this.warnedChestFullToday = false;
             this.depositCooldown = 0;
             // carry is deliberately NOT cleared: products are never lost.
         }
 
-        public int ChargeForToday() => this.CollectedToday * this.Config.ValentinaAnimalPrice;
+        public int ChargeForToday()
+        {
+            int total = this.CollectedToday * this.Config.ValentinaAnimalPrice;
+            // v0.6.0: festival/special days pay a little more
+            // (default +50%, configurable). Sundays are normal.
+            if (total > 0 && Utility.isFestivalDay(Game1.dayOfMonth, Game1.season))
+                total += total * this.Config.FestivalPayBonusPercent / 100;
+            return total;
+        }
 
         /// <summary>
         /// End of shift safety net: deposit everything still carried so no
@@ -356,6 +375,12 @@ namespace HectorMods.FarmHelpers.Tasks
                     break;
                 case State.DepositWait:
                     this.UpdateDepositWait(location, dt);
+                    break;
+                case State.PetWait:
+                    this.UpdatePetWait(location, dt);
+                    break;
+                case State.DoorWait:
+                    this.UpdateDoorWait(location, dt);
                     break;
                 case State.Break:
                     this.UpdateBreak(dt);
@@ -701,6 +726,33 @@ namespace HectorMods.FarmHelpers.Tasks
                 }
             }
 
+            // v0.6.0 animal doors: open every coop/barn in the
+            // morning, close them all at 17:30, walking to each
+            // door. If closing time catches her inside a building
+            // she walks out first, so she never traps herself.
+            if (onFarm && this.TryStartDoorPhase(farm))
+                return;
+            if (!onFarm && Game1.timeOfDay >= 1730 && this.HasDoorPhaseLeft(farm, open: false))
+            {
+                if (this.TryWalkToExit(location))
+                    return;
+                this.rescanTimer = 5.0;
+                return;
+            }
+
+            // v0.6.0: pet every animal here once a day (farm animals
+            // and the player's pet), walking to each one, before
+            // collecting products in this location.
+            var petHere = this.ScanPetTargets(location);
+            if (petHere.Count > 0)
+            {
+                if (this.TryChooseNearest(location, petHere, Goal.PetAnimal))
+                    return;
+                // Unreachable right now: fall through to collecting
+                // instead of standing still; petting retries later.
+                this.Monitor.Log($"Valentina: {petHere.Count} animals to pet in {location.Name} but none reachable right now, collecting meanwhile.", LogLevel.Warn);
+            }
+
             // Nearest work in the location she is in right now.
             if (workHere.Count > 0)
             {
@@ -740,6 +792,16 @@ namespace HectorMods.FarmHelpers.Tasks
 
             var buildingsWithWork = work.Where(w => w.Building != null)
                 .Select(w => w.Building).Distinct().ToList();
+            // v0.6.0: also enter buildings whose animals still need
+            // petting today, even if no product is ready inside.
+            foreach (Building building in farm.buildings)
+            {
+                if (buildingsWithWork.Contains(building))
+                    continue;
+                GameLocation indoors = building.indoors.Value;
+                if (indoors is AnimalHouse && this.ScanPetTargets(indoors).Count > 0)
+                    buildingsWithWork.Add(building);
+            }
             if (buildingsWithWork.Count > 0)
             {
                 Building nearest = buildingsWithWork
@@ -747,7 +809,7 @@ namespace HectorMods.FarmHelpers.Tasks
                     .First();
                 if (this.TryWalkTo(location, this.DoorTile(nearest), Goal.EnterBuilding, nearest))
                 {
-                    this.Monitor.Log($"Valentina heading to {nearest.buildingType.Value} ({work.Count(w => w.Building == nearest)} products inside).", LogLevel.Info);
+                    this.Monitor.Log($"Valentina heading to {nearest.buildingType.Value} ({work.Count(w => w.Building == nearest)} products inside, animals to pet inside too).", LogLevel.Info);
                     return;
                 }
                 this.rescanTimer = 5.0;
@@ -760,13 +822,118 @@ namespace HectorMods.FarmHelpers.Tasks
             this.rescanTimer = 5.0;
         }
 
+        /// <summary>
+        /// v0.6.0: every farm animal in this location not yet petted
+        /// today, plus the player's pet(s) when they are here.
+        /// </summary>
+        private List<WorkTarget> ScanPetTargets(GameLocation location)
+        {
+            var targets = new List<WorkTarget>();
+            foreach (FarmAnimal animal in location.Animals.Values)
+            {
+                if (animal == null)
+                    continue;
+                string key = $"animal:{animal.myID.Value}";
+                if (this.pettedToday.Contains(key))
+                    continue;
+                targets.Add(new WorkTarget
+                {
+                    Location = location,
+                    Tile = new Point((int)animal.Tile.X, (int)animal.Tile.Y),
+                    Animal = animal,
+                    Key = key,
+                });
+            }
+            foreach (NPC character in location.characters)
+            {
+                if (character is Pet pet)
+                {
+                    string key = $"pet:{pet.Name}";
+                    if (this.pettedToday.Contains(key))
+                        continue;
+                    targets.Add(new WorkTarget
+                    {
+                        Location = location,
+                        Tile = new Point((int)pet.Tile.X, (int)pet.Tile.Y),
+                        Pet = pet,
+                        Key = key,
+                    });
+                }
+            }
+            return targets;
+        }
+
+        private static bool IsAnimalBuilding(Building building)
+            => building.indoors.Value is AnimalHouse;
+
+        private string DoorKey(Building building, bool open)
+            => $"{(open ? "open" : "close")}:{building.buildingType.Value}:{building.tileX.Value},{building.tileY.Value}";
+
+        private bool HasDoorPhaseLeft(GameLocation farm, bool open)
+        {
+            foreach (Building building in farm.buildings)
+            {
+                if (!IsAnimalBuilding(building))
+                    continue;
+                if (this.doorAttemptedToday.Contains(this.DoorKey(building, open)))
+                    continue;
+                bool isOpen = GameReflection.IsAnimalDoorOpen(building, out bool known);
+                if (!known || isOpen != open)
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// v0.6.0: walk to each animal building door and open it
+        /// (morning) or close it (from 17:30). Doors already in the
+        /// right state are skipped; unreachable doors are attempted
+        /// once per phase and logged, never looped on. Modded
+        /// animal houses are included via the AnimalHouse check.
+        /// Returns true when she started walking to a door.
+        /// </summary>
+        private bool TryStartDoorPhase(GameLocation farm)
+        {
+            bool open = Game1.timeOfDay < 1730;
+            foreach (Building building in farm.buildings
+                .Where(IsAnimalBuilding)
+                .OrderBy(b => Vector2.Distance(this.Npc.Tile, this.DoorTile(b).ToVector2())))
+            {
+                string key = this.DoorKey(building, open);
+                if (this.doorAttemptedToday.Contains(key))
+                    continue;
+                bool isOpen = GameReflection.IsAnimalDoorOpen(building, out bool known);
+                if (known && isOpen == open)
+                {
+                    this.doorAttemptedToday.Add(key);
+                    this.Monitor.Log($"Valentina: {building.buildingType.Value} animal door already {(open ? "open" : "closed")}, skipping.", LogLevel.Debug);
+                    continue;
+                }
+                this.pendingDoor = building;
+                this.pendingDoorOpen = open;
+                if (this.TryWalkTo(farm, this.DoorTile(building),
+                        open ? Goal.OpenDoor : Goal.CloseDoor, building))
+                {
+                    // TryWalkTo stores the building as pendingBuilding;
+                    // keep our own reference for the door action.
+                    this.pendingDoor = building;
+                    this.Monitor.Log($"Valentina heading to {(open ? "open" : "close")} the {building.buildingType.Value} animal door.", LogLevel.Info);
+                    return true;
+                }
+                this.Monitor.Log($"Valentina: cannot reach the {building.buildingType.Value} door to {(open ? "open" : "close")} it, skipping it today.", LogLevel.Warn);
+                this.doorAttemptedToday.Add(key);
+                this.pendingDoor = null;
+            }
+            return false;
+        }
+
         private Point DoorTile(Building building)
         {
             Point door = building.humanDoor.Value;
             return new Point(building.tileX.Value + door.X, building.tileY.Value + door.Y);
         }
 
-        private bool TryChooseNearest(GameLocation location, List<WorkTarget> workHere)
+        private bool TryChooseNearest(GameLocation location, List<WorkTarget> workHere, Goal goal = Goal.Collect)
         {
             Point origin = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
             var distances = new Dictionary<Point, int>();
@@ -800,8 +967,11 @@ namespace HectorMods.FarmHelpers.Tasks
 
             this.target = best;
             this.chaseAttempts = 0;
-            this.StartWalking(location, parents, origin, bestStand, Goal.Collect);
-            this.Monitor.Log($"Valentina heading to {(best.Animal != null ? best.Animal.Name : best.GroundObject.DisplayName)} at {best.Tile} in {location.Name} (path {this.path.Count} tiles, {workHere.Count - 1} more here).", LogLevel.Debug);
+            this.StartWalking(location, parents, origin, bestStand, goal);
+            string bestName = best.Animal != null ? best.Animal.Name
+                : best.Pet != null ? best.Pet.Name
+                : best.GroundObject.DisplayName;
+            this.Monitor.Log($"Valentina heading to {bestName} at {best.Tile} in {location.Name} ({(goal == Goal.PetAnimal ? "to pet" : "to collect")}, path {this.path.Count} tiles, {workHere.Count - 1} more here).", LogLevel.Debug);
             return true;
         }
 
@@ -900,7 +1070,15 @@ namespace HectorMods.FarmHelpers.Tasks
                     return;
                 }
                 this.Monitor.Log($"Valentina: could not reach her goal ({this.goal}) in {this.targetTimeout:0}s, skipping it today.", LogLevel.Warn);
-                if (this.target != null)
+                if (this.goal == Goal.PetAnimal && this.target != null)
+                    this.pettedToday.Add(this.target.Key);
+                else if ((this.goal == Goal.OpenDoor || this.goal == Goal.CloseDoor)
+                    && this.pendingDoor != null)
+                {
+                    this.doorAttemptedToday.Add(this.DoorKey(this.pendingDoor, this.pendingDoorOpen));
+                    this.pendingDoor = null;
+                }
+                else if (this.target != null)
                     this.skippedToday.Add(this.target.Key);
                 this.path.Clear();
                 this.state = State.Idle;
@@ -911,27 +1089,37 @@ namespace HectorMods.FarmHelpers.Tasks
             }
 
             // Animals wander: if hers moved away, re-path to where it is now.
-            if (this.goal == Goal.Collect && this.target?.Animal != null)
+            // v0.6.0: same chase for petting farm animals and the pet.
+            if ((this.goal == Goal.Collect || this.goal == Goal.PetAnimal)
+                && (this.target?.Animal != null || this.target?.Pet != null))
             {
                 this.repathTimer += dt;
-                Point animalTile = new Point((int)this.target.Animal.Tile.X, (int)this.target.Animal.Tile.Y);
+                Vector2 chasedTileF = this.target.Animal != null
+                    ? this.target.Animal.Tile
+                    : this.target.Pet.Tile;
+                Point animalTile = new Point((int)chasedTileF.X, (int)chasedTileF.Y);
                 if (this.repathTimer >= 1.0 && animalTile != this.target.Tile
-                    && Vector2.Distance(this.Npc.Tile, this.target.Animal.Tile) > 2f)
+                    && Vector2.Distance(this.Npc.Tile, chasedTileF) > 2f)
                 {
                     this.repathTimer = 0;
                     WorkTarget chased = this.target;
+                    Goal chasedGoal = this.goal;
                     chased.Tile = animalTile;
                     if (++this.chaseAttempts > 5
-                        || !this.TryWalkTo(location, animalTile, Goal.Collect, null))
+                        || !this.TryWalkTo(location, animalTile, chasedGoal, null))
                     {
-                        this.Monitor.Log($"Valentina: {chased.Animal.Name} keeps wandering off, skipping it today.", LogLevel.Warn);
-                        this.skippedToday.Add(chased.Key);
+                        string chasedName = chased.Animal != null ? chased.Animal.Name : chased.Pet.Name;
+                        this.Monitor.Log($"Valentina: {chasedName} keeps wandering off, skipping it today.", LogLevel.Warn);
+                        if (chasedGoal == Goal.PetAnimal)
+                            this.pettedToday.Add(chased.Key);
+                        else
+                            this.skippedToday.Add(chased.Key);
                         this.state = State.Idle;
                         this.goal = Goal.None;
                         this.target = null;
                         return;
                     }
-                    this.target = chased; // TryWalkTo cleared it; restore for collect
+                    this.target = chased; // TryWalkTo cleared it; restore
                     return;
                 }
             }
@@ -975,7 +1163,15 @@ namespace HectorMods.FarmHelpers.Tasks
                         return;
                     }
                     this.Monitor.Log($"Valentina: way blocked at {nextTile} and no alternative route, skipping.", LogLevel.Warn);
-                    if (savedTarget != null)
+                    if (savedGoal == Goal.PetAnimal && savedTarget != null)
+                        this.pettedToday.Add(savedTarget.Key);
+                    else if ((savedGoal == Goal.OpenDoor || savedGoal == Goal.CloseDoor)
+                        && this.pendingDoor != null)
+                    {
+                        this.doorAttemptedToday.Add(this.DoorKey(this.pendingDoor, this.pendingDoorOpen));
+                        this.pendingDoor = null;
+                    }
+                    else if (savedTarget != null)
                         this.skippedToday.Add(savedTarget.Key);
                     this.state = State.Idle;
                     this.goal = Goal.None;
@@ -1045,6 +1241,19 @@ namespace HectorMods.FarmHelpers.Tasks
                 case Goal.GoDeposit:
                     this.waitTimer = Math.Max(0.2, this.Config.SecondsPerTile);
                     this.state = State.DepositWait;
+                    break;
+                case Goal.PetAnimal:
+                    if (this.target != null)
+                        this.FaceToward(this.target.Tile);
+                    this.waitTimer = Math.Max(0.2, this.Config.SecondsPerTile);
+                    this.state = State.PetWait;
+                    break;
+                case Goal.OpenDoor:
+                case Goal.CloseDoor:
+                    if (this.pendingDoor != null)
+                        this.FaceToward(this.DoorTile(this.pendingDoor));
+                    this.waitTimer = Math.Max(0.2, this.Config.SecondsPerTile);
+                    this.state = State.DoorWait;
                     break;
                 default:
                     this.state = State.Idle;
@@ -1118,6 +1327,69 @@ namespace HectorMods.FarmHelpers.Tasks
             }
             // Exactly one product per wait cycle; the next target is chosen
             // only now, from her current position.
+        }
+
+        /// <summary>
+        /// v0.6.0: pet one farm animal or the player's pet, using the
+        /// game's own petting logic (friendship, heart, daily flag),
+        /// exactly once per animal per day from right beside it.
+        /// </summary>
+        private void UpdatePetWait(GameLocation location, double dt)
+        {
+            this.AnimateBasketWait(dt);
+            this.waitTimer -= dt;
+            if (this.waitTimer > 0)
+                return;
+            WorkTarget target = this.target;
+            this.target = null;
+            this.goal = Goal.None;
+            this.state = State.Idle;
+            this.rescanTimer = 0;
+            if (target == null)
+                return;
+            // Mark first: whatever happens, never loop on this animal.
+            this.pettedToday.Add(target.Key);
+            Vector2 targetTile = target.Animal != null
+                ? target.Animal.Tile
+                : target.Pet != null ? target.Pet.Tile
+                : new Vector2(target.Tile.X, target.Tile.Y);
+            if (Vector2.Distance(this.Npc.Tile, targetTile) > 2.0f)
+            {
+                this.Monitor.Log("Valentina: animal/pet moved out of reach, not petting from a distance.", LogLevel.Warn);
+                return;
+            }
+            if (target.Animal != null)
+            {
+                target.Animal.pet(Game1.player);
+                this.Monitor.Log($"Valentina petted {target.Animal.Name} in {location.Name}.", LogLevel.Info);
+            }
+            else if (target.Pet != null)
+            {
+                // Vanilla pet interaction: friendship + heart, once a day.
+                bool handled = target.Pet.checkAction(Game1.player, location);
+                if (!handled)
+                    target.Pet.doEmote(20); // heart
+                this.Monitor.Log($"Valentina petted the pet {target.Pet.Name} in {location.Name}.", LogLevel.Info);
+            }
+        }
+
+        /// <summary>v0.6.0: open/close one animal door after walking to it.</summary>
+        private void UpdateDoorWait(GameLocation location, double dt)
+        {
+            this.AnimateBasketWait(dt);
+            this.waitTimer -= dt;
+            if (this.waitTimer > 0)
+                return;
+            Building building = this.pendingDoor;
+            bool open = this.pendingDoorOpen;
+            this.pendingDoor = null;
+            this.goal = Goal.None;
+            this.state = State.Idle;
+            this.rescanTimer = 0;
+            if (building == null)
+                return;
+            this.doorAttemptedToday.Add(this.DoorKey(building, open));
+            GameReflection.SetAnimalDoor(building, open, this.Monitor);
         }
 
         private void UpdateDepositWait(GameLocation location, double dt)
