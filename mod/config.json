@@ -1,0 +1,16 @@
+{
+  "PrototypeMode": true,
+  "GustavoStartTime": 700,
+  "GustavoEndTime": 1300,
+  "GustavoMateBreakStart": 1000,
+  "GustavoMateBreakEnd": 1020,
+  "ValentinaStartTime": 700,
+  "ValentinaEndTime": 1100,
+  "WorkSunday": false,
+  "WorkFestivals": false,
+  "GustavoWateringPrice": 2,
+  "GustavoHarvestPrice": 5,
+  "ValentinaAnimalPrice": 10,
+  "SecondsPerTile": 1.2,
+  "LetterDay": 3
+}
