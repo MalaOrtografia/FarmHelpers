@@ -1,5 +1,5 @@
 {
-  "PrototypeMode": true,
+  "PrototypeMode": false,
   "GustavoStartTime": 700,
   "GustavoEndTime": 1900,
   "GustavoBreakStart": 1200,
