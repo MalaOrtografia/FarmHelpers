@@ -46,6 +46,17 @@ namespace HectorMods.FarmHelpers
         private readonly Queue<(Item Item, string Message)> pendingHoldUps =
             new Queue<(Item Item, string Message)>();
 
+        // v0.6.2 multiplayer: only the main player (host in online
+        // co-op, player 1 in split-screen, the player in single
+        // player) simulates the helpers: spawning, tasks, waiting
+        // NPCs, letter, markers, charging and save-data writes.
+        // Farmhands previously ran all of that too, with an empty
+        // (unhired) local state, which could spawn duplicates and
+        // never let them talk (their local NPC references are
+        // null; they only see the host's synced NPCs). Farmhands
+        // now only converse (see OnButtonPressed).
+        private bool IsMainPlayer => Context.IsMainPlayer;
+
         public override void Entry(IModHelper helper)
         {
             this.Config = helper.ReadConfig<ModConfig>();
@@ -139,8 +150,12 @@ namespace HectorMods.FarmHelpers
 
         private void OnSaveLoaded(object sender, SaveLoadedEventArgs e)
         {
-            this.State = this.Helper.Data.ReadSaveData<HelperState>("hectormods-farmhelpers-state")
-                         ?? new HelperState();
+            // Save data belongs to the host's save; a farmhand
+            // keeps an unused default state and never reads/writes it.
+            this.State = this.IsMainPlayer
+                ? this.Helper.Data.ReadSaveData<HelperState>("hectormods-farmhelpers-state")
+                  ?? new HelperState()
+                : new HelperState();
             this.gustavoWaiting = null;
             this.valentinaWaiting = null;
             this.pendingQuestionHelper = null;
@@ -163,7 +178,7 @@ namespace HectorMods.FarmHelpers
         /// </summary>
         private void TryGiveMarkers()
         {
-            if (!Context.IsWorldReady || Game1.player == null)
+            if (!this.IsMainPlayer || !Context.IsWorldReady || Game1.player == null)
                 return;
             this.markerScanElapsed += 5.0; // called on the 5s retry timer
             bool changed = false;
@@ -275,7 +290,7 @@ namespace HectorMods.FarmHelpers
         /// </summary>
         private void UpdatePendingHoldUps()
         {
-            if (this.pendingHoldUps.Count == 0 || !Context.IsPlayerFree || Game1.player == null)
+            if (!this.IsMainPlayer || this.pendingHoldUps.Count == 0 || !Context.IsPlayerFree || Game1.player == null)
                 return;
             var (item, message) = this.pendingHoldUps.Dequeue();
             try
@@ -316,10 +331,15 @@ namespace HectorMods.FarmHelpers
 
         private void OnDayStarted(object sender, DayStartedEventArgs e)
         {
-            this.Gustavo.ResetDay();
-            this.Valentina.ResetDay();
+            // Daily talk counts reset for every player (farmhands
+            // converse too); simulation reset/letter/markers are
+            // host-only.
             this.talkCountToday.Clear();
             this.talkCountDay = (int)Game1.stats.DaysPlayed;
+            if (!this.IsMainPlayer)
+                return;
+            this.Gustavo.ResetDay();
+            this.Valentina.ResetDay();
             // v0.5.0 (Héctor's correction): the letter arrives the
             // first morning with the mod installed (6:00 mailbox),
             // and they already wait at the bus stop that same day.
@@ -356,7 +376,10 @@ namespace HectorMods.FarmHelpers
 
         private void OnUpdateTicked(object sender, UpdateTickedEventArgs e)
         {
-            if (!Context.IsWorldReady)
+            // Host-only simulation (spawn/tasks/waiting/markers):
+            // a farmhand running this spawned duplicate helpers
+            // from her empty local state.
+            if (!this.IsMainPlayer || !Context.IsWorldReady)
                 return;
 
             this.markerRetryTimer -= Game1.currentGameTime.ElapsedGameTime.TotalSeconds;
@@ -444,6 +467,8 @@ namespace HectorMods.FarmHelpers
 
         private void OnDayEnding(object sender, DayEndingEventArgs e)
         {
+            if (!this.IsMainPlayer)
+                return; // charging/deposit/state are host-only
             // Safety net first: anything either helper still carries
             // gets deposited (marker chest / player / debris), never lost.
             this.Gustavo.EndOfShift(Game1.getFarm());
@@ -497,7 +522,7 @@ namespace HectorMods.FarmHelpers
         /// </summary>
         private void MaybeSendLetter()
         {
-            if (this.Config.PrototypeMode)
+            if (!this.IsMainPlayer || this.Config.PrototypeMode)
                 return;
             int today = (int)Game1.stats.DaysPlayed;
             if (this.State.LetterSent)
@@ -534,6 +559,8 @@ namespace HectorMods.FarmHelpers
         private NPC ManageWaitingNpc(string name, NPC waiting, bool hired, bool paused, int startDay,
             int startTime, int endTime, Vector2 tile)
         {
+            if (!this.IsMainPlayer)
+                return waiting; // waiting NPCs are host-spawned/synced
             // Wait at the stop while unhired, paused, or hired but
             // not started yet (hire day: work begins tomorrow,
             // so they stay at the stop that day).
@@ -634,14 +661,30 @@ namespace HectorMods.FarmHelpers
             string name = null;
             NPC npc = null;
             float bestDistance = isTap ? 1.6f : 2.6f;
-            foreach (var candidate in new[]
+            // v0.6.2: on the host the helpers are the local task/
+            // waiting references; on a farmhand those are null and
+            // the helpers exist only as the host's SYNCED NPCs in
+            // her current location, so also scan the location's
+            // characters by name (deduped by reference).
+            var candidates = new List<(string Name, NPC Npc)>
             {
                 ("Gustavo", this.gustavoWaiting), ("Valentina", this.valentinaWaiting),
                 ("Gustavo", this.Gustavo.Npc), ("Valentina", this.Valentina.Npc)
-            })
+            };
+            if (Game1.player.currentLocation != null)
             {
-                NPC c = candidate.Item2;
-                if (c == null || c.currentLocation != Game1.player.currentLocation)
+                foreach (NPC synced in Game1.player.currentLocation.characters)
+                {
+                    if (synced != null && (synced.Name == "Gustavo" || synced.Name == "Valentina"))
+                        candidates.Add((synced.Name, synced));
+                }
+            }
+            var seen = new HashSet<NPC>();
+            foreach (var candidate in candidates)
+            {
+                NPC c = candidate.Npc;
+                if (c == null || !seen.Add(c)
+                    || c.currentLocation != Game1.player.currentLocation)
                     continue;
                 float playerDistance = Vector2.Distance(Game1.player.Tile, c.Tile);
                 // Tap: measure cursor->NPC (sprite is 2 tiles tall,
@@ -653,7 +696,7 @@ namespace HectorMods.FarmHelpers
                 if (distance <= bestDistance && (!isTap || playerDistance <= 3.6f))
                 {
                     bestDistance = distance;
-                    name = candidate.Item1;
+                    name = candidate.Name;
                     npc = c;
                 }
             }
@@ -662,7 +705,31 @@ namespace HectorMods.FarmHelpers
             // Consume the tap/action so vanilla doesn't also swing
             // a tool or open its own interaction on the same press.
             this.Helper.Input.Suppress(e.Button);
-            npc.faceDirection(this.DirectionToward(npc.Tile, Game1.player.Tile));
+            if (this.IsMainPlayer)
+                npc.faceDirection(this.DirectionToward(npc.Tile, Game1.player.Tile));
+
+            // v0.6.2 (Héctor): a farmhand (or split-screen player
+            // 2) can CONVERSE only -- presentation on the 1st touch
+            // of the day, extra line on the 2nd, friendly working
+            // line after that, greeted by HER character's gender.
+            // No hire/pause/fire menu ever: management stays with
+            // the host. Her local state is empty, so this branch
+            // must not consult IsStartedHelper/State.
+            if (!this.IsMainPlayer)
+            {
+                int farmhandTouch = this.RegisterTalkTouch(name);
+                string farmhandText = farmhandTouch == 1
+                    ? this.PresentationText(name)
+                    : farmhandTouch == 2
+                        ? this.ExtraLineText(name)
+                        : this.Helper.Translation.Get(name.ToLowerInvariant() + ".working-intro");
+                this.EnsureLocalPortrait(name, npc);
+                var farmhandTalk = new Dialogue(npc, null, farmhandText);
+                npc.CurrentDialogue.Push(farmhandTalk);
+                Game1.drawDialogue(npc);
+                this.Monitor.Log($"{name}: farmhand dialogue touch #{farmhandTouch} for player {Game1.player.Name} ({(Game1.player.IsMale ? "patrón" : "patrona")}).", LogLevel.Info);
+                return;
+            }
 
             // v0.6.0 daily dialogue flow for hired helpers who have
             // started work (working or paused; prototype counts as
@@ -704,6 +771,25 @@ namespace HectorMods.FarmHelpers
             this.pendingQuestionHelper = name;
             this.pendingQuestionMenuSeen = false;
             this.pendingQuestionTimer = 0;
+        }
+
+        /// <summary>
+        /// v0.6.2: a synced NPC's portrait texture is not reliably
+        /// synced to farmhands (it can be null/default there), so
+        /// load this client's own Portraits/<name> asset -- already
+        /// provided via OnAssetRequested on every client -- before
+        /// showing dialogue.
+        /// </summary>
+        private void EnsureLocalPortrait(string name, NPC npc)
+        {
+            try
+            {
+                npc.Portrait = this.Helper.GameContent.Load<Texture2D>($"Portraits/{name}");
+            }
+            catch (Exception ex)
+            {
+                this.Monitor.Log($"Could not load local portrait for {name} ({ex.GetType().Name}: {ex.Message}); dialogue will use whatever portrait the synced NPC has.", LogLevel.Warn);
+            }
         }
 
         /// <summary>Hired and already started (working or paused), or prototype mode.</summary>
@@ -775,7 +861,7 @@ namespace HectorMods.FarmHelpers
         /// <summary>After the intro dialogue box closes, show the choice.</summary>
         private void UpdatePendingQuestion(GameTime time)
         {
-            if (this.pendingQuestionHelper == null)
+            if (!this.IsMainPlayer || this.pendingQuestionHelper == null)
                 return;
             this.pendingQuestionTimer += time.ElapsedGameTime.TotalSeconds;
             if (Game1.activeClickableMenu != null)
@@ -823,6 +909,8 @@ namespace HectorMods.FarmHelpers
 
         private void HandleTalkAnswer(string name, string answer)
         {
+            if (!this.IsMainPlayer)
+                return; // hire/pause/fire is host-only, always
             bool isGustavo = name == "Gustavo";
             string prefix = name.ToLowerInvariant();
             GameLocation farm = Game1.getFarm();
@@ -924,6 +1012,8 @@ namespace HectorMods.FarmHelpers
 
         private void SaveState()
         {
+            if (!this.IsMainPlayer)
+                return; // never let a farmhand write host save data
             this.Helper.Data.WriteSaveData("hectormods-farmhelpers-state", this.State);
         }
 
