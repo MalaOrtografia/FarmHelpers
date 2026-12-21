@@ -1,7 +1,7 @@
 {
   "Name": "Farm Helpers - Gustavo and Valentina",
   "Author": "HectorMods",
-  "Version": "0.6.0",
+  "Version": "0.6.1",
   "Description": "Gustavo (Argentine) waters and harvests your crops tile by tile and fills your pet's water bowl; Valentina (Mexican) collects animal products, pets every animal and opens/closes the animal doors. Slow, realistic helpers who work every day and charge per task.",
   "UniqueID": "HectorMods.FarmHelpers",
   "EntryDll": "HectorMods.FarmHelpers.dll",
