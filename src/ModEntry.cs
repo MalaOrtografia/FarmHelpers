@@ -19,6 +19,12 @@ namespace HectorMods.FarmHelpers
         private GustavoTask Gustavo;
         private ValentinaTask Valentina;
         private double markerRetryTimer;
+        // v0.3.3: consecutive marker scans that found nothing; a
+        // marker is only given after several scans over time with
+        // the farm's objects actually loaded (see TryGiveMarker).
+        private int matecitoScanMisses;
+        private int tacoScanMisses;
+        private double markerScanElapsed;
 
         public override void Entry(IModHelper helper)
         {
@@ -124,6 +130,7 @@ namespace HectorMods.FarmHelpers
         {
             if (!Context.IsWorldReady || Game1.player == null)
                 return;
+            this.markerScanElapsed += 5.0; // called on the 5s retry timer
             bool changed = false;
             changed |= this.TryGiveMarker(
                 ChestFinder.MatecitoId, this.State.MatecitoGiven,
@@ -155,12 +162,32 @@ namespace HectorMods.FarmHelpers
             }
             // Already designating a chest somewhere (the usual case
             // when flags revert): that marker counts as given.
-            var existingChest = ChestFinder.FindAnywhere(itemId, Game1.getFarm());
+            GameLocation farm = Game1.getFarm();
+            var existingChest = ChestFinder.FindAnywhere(itemId, farm);
             if (existingChest != null)
             {
                 markGiven();
                 this.Monitor.Log($"Marker {itemId} already in a chest at {existingChest.Describe()}, not giving another.", LogLevel.Info);
                 return true;
+            }
+            // v0.3.3 (log evidence: markers given again although the
+            // matecito was already in its chest, which Gustavo's
+            // spawn scan found minutes later): the first scan can run
+            // before locations/chest contents are fully loaded, so a
+            // single miss proves nothing. Log the scan state and only
+            // give after 3 consecutive misses spanning the retry
+            // timer with farm objects present. A genuinely new save
+            // just receives its markers ~10-15s later.
+            int misses = itemId == ChestFinder.MatecitoId
+                ? ++this.matecitoScanMisses
+                : ++this.tacoScanMisses;
+            int farmObjects = farm?.objects?.Count ?? -1;
+            int locations = Game1.locations?.Count ?? -1;
+            this.Monitor.Log($"Marker scan for {itemId}: not in inventory ({Game1.player.Items.Count} slots) nor any chest; farm objects={farmObjects}, locations={locations}, miss #{misses}, scan elapsed~{this.markerScanElapsed:0}s.", LogLevel.Info);
+            if (misses < 3 || farmObjects <= 0 || locations <= 0)
+            {
+                this.Monitor.Log($"Marker {itemId} not given yet: waiting for repeated scans with world fully loaded (miss #{misses}/3).", LogLevel.Info);
+                return false;
             }
             Item marker = ItemRegistry.Create("(O)" + itemId);
             if (marker == null)
