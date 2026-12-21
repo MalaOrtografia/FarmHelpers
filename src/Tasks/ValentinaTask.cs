@@ -1,4 +1,7 @@
+using System;
 using System.Collections.Generic;
+using System.Linq;
+using Microsoft.Xna.Framework;
 using StardewModdingAPI;
 using StardewValley;
 using StardewValley.Buildings;
@@ -7,17 +10,76 @@ using HectorMods.FarmHelpers.Helpers;
 namespace HectorMods.FarmHelpers.Tasks
 {
     /// <summary>
-    /// Valentina: collects animal products slowly, animal by animal.
-    /// Phase 1: structure + scanning only. Walking into coops/barns and collecting
-    /// ground eggs / milking / shearing is phase 2 (needs cross-location pathfinding).
+    /// Valentina: collects animal products slowly, one by one, like a real character.
+    ///
+    /// v0.2.0: she really works. Same manual, time-paced movement as Gustavo
+    /// (never PathFindController, which completed instantly on Android): she
+    /// physically walks tile by tile at WalkTilesPerSecond, waits SecondsPerTile
+    /// next to each product/animal, and collects exactly ONE per wait cycle.
+    ///
+    /// Route: ground products (eggs, feathers, truffles...) and animals with
+    /// produce ready (milk, wool) on the farm and inside coops/barns
+    /// (AnimalHouse interiors). She walks to the building door, steps inside,
+    /// collects everything there nearest-first, walks back out, and deposits
+    /// into the chest containing her taco marker when she finishes a building,
+    /// carries 10+ products, or no work is left.
+    ///
+    /// No taco chest: products are NEVER lost. She keeps carrying them (and
+    /// warns once a day in the log); if a chest appears she deposits there.
+    /// At the end of her shift anything still carried goes to the taco chest
+    /// if there is one, otherwise to the player's inventory, and any remainder
+    /// is dropped as debris by the farmhouse door.
     /// </summary>
     public class ValentinaTask
     {
+        private enum State { Idle, Walking, CollectWait, DepositWait }
+        private enum Goal { None, Collect, EnterBuilding, ExitBuilding, GoDeposit }
+
+        private sealed class WorkTarget
+        {
+            public GameLocation Location;
+            public Building Building; // null = outdoors on the farm
+            public Point Tile;
+            public FarmAnimal Animal; // set for milk/wool, null for ground products
+            public Object GroundObject; // set for ground products, null for animals
+            public string Key;
+        }
+
+        // Ground animal products by item id (eggs of every kind, feathers,
+        // rabbit's foot, wool, truffle, milk left on the ground...).
+        private static readonly HashSet<string> GroundProductIds = new HashSet<string>
+        {
+            "174", "176", "180", "182", "107", "289", "305", "928", // eggs
+            "184", "186", "436", "438", // milk / goat milk
+            "440", "444", "446", "430", // wool, duck feather, rabbit's foot, truffle
+        };
+
         private readonly IMonitor Monitor;
         private readonly ModConfig Config;
 
+        private readonly Queue<Point> path = new Queue<Point>();
+        private readonly List<Item> carry = new List<Item>();
+        private readonly HashSet<string> skippedToday = new HashSet<string>();
+
+        private State state = State.Idle;
+        private Goal goal = Goal.None;
+        private WorkTarget target;
+        private Building pendingBuilding;
+        private Point standTile;
+        private double waitTimer;
+        private double rescanTimer;
+        private double targetTimer;
+        private double targetTimeout = 30.0;
+        private double repathTimer;
+        private int chaseAttempts;
+        private double walkAnimTimer;
+        private int currentDirection = 2;
+        private bool warnedNoChestToday;
+
         public NPC Npc { get; private set; }
         public int CollectedToday { get; private set; }
+        public int CarryingCount => this.carry.Sum(item => item.Stack);
+        public bool IsWorking => this.Npc != null && this.state != State.Idle;
 
         public ValentinaTask(IMonitor monitor, ModConfig config)
         {
@@ -25,34 +87,700 @@ namespace HectorMods.FarmHelpers.Tasks
             this.Config = config;
         }
 
-        /// <summary>Counts animals with produce ready, per building interior. Used to plan her route.</summary>
-        public Dictionary<string, int> ScanReadyProduce(GameLocation farm)
+        public void Spawn(GameLocation farm, NPC npc)
         {
-            var result = new Dictionary<string, int>();
-            foreach (Building building in farm.buildings)
-            {
-                GameLocation indoors = building.indoors.Value;
-                if (indoors == null)
-                    continue;
-                int ready = 0;
-                foreach (FarmAnimal animal in indoors.Animals.Values)
-                {
-                    if (!string.IsNullOrEmpty(animal.currentProduce.Value))
-                        ready++;
-                }
-                // ground produce (eggs, duck feathers, rabbit's feet...)
-                foreach (var obj in indoors.objects.Values)
-                {
-                    if (obj.Category == StardewValley.Object.EggCategory)
-                        ready++;
-                }
-                if (ready > 0)
-                    result[building.buildingType.Value] = ready;
-            }
-            return result;
+            this.Npc = npc;
+            this.Npc.controller = null; // never let a path controller move her
+            farm.addCharacter(npc);
+            this.state = State.Idle;
+            this.goal = Goal.None;
+            this.rescanTimer = 0;
+            this.path.Clear();
+            int work = this.ScanWork(farm).Count;
+            this.Monitor.Log($"Valentina spawned at tile {this.Npc.Tile} with {work} animal products to collect{(this.carry.Count > 0 ? $", still carrying {this.CarryingCount} from before" : "")}.", LogLevel.Info);
+        }
+
+        public void Despawn(string reason)
+        {
+            if (this.Npc != null)
+                this.Monitor.Log($"Valentina leaving ({reason}){(this.carry.Count > 0 ? $", carrying {this.CarryingCount} products to deposit later" : "")}.", LogLevel.Info);
+            this.Npc?.currentLocation?.characters.Remove(this.Npc);
+            this.Npc = null;
+            this.path.Clear();
+            this.state = State.Idle;
+            this.goal = Goal.None;
+            this.target = null;
+        }
+
+        public void ResetDay()
+        {
+            this.CollectedToday = 0;
+            this.skippedToday.Clear();
+            this.warnedNoChestToday = false;
+            // carry is deliberately NOT cleared: products are never lost.
         }
 
         public int ChargeForToday() => this.CollectedToday * this.Config.ValentinaAnimalPrice;
-        public void ResetDay() => this.CollectedToday = 0;
+
+        /// <summary>
+        /// End of shift safety net: deposit everything still carried so no
+        /// product is ever lost (taco chest, else player inventory, else
+        /// debris by the farmhouse door).
+        /// </summary>
+        public void EndOfShift(GameLocation farm)
+        {
+            if (this.carry.Count == 0)
+                return;
+            Chest chest = ChestFinder.Find(farm, ChestFinder.TacoId);
+            var remaining = new List<Item>();
+            foreach (Item item in this.carry)
+            {
+                Item leftover = chest?.addItem(item);
+                if (chest != null && leftover == null)
+                    this.Monitor.Log($"Valentina deposited {item.Stack}x {item.DisplayName} in her taco chest at end of shift.", LogLevel.Info);
+                else
+                    remaining.Add(leftover ?? item);
+            }
+            if (chest == null)
+                this.Monitor.Log($"Valentina: no taco chest found, giving {remaining.Sum(i => i.Stack)} products to the player instead. Put her taco in a chest so she can deposit there.", LogLevel.Warn);
+            foreach (Item item in remaining)
+            {
+                if (!Game1.player.addItemToInventoryBool(item))
+                {
+                    Game1.createItemDebris(item, new Vector2(64, 16) * Game1.tileSize, 2, farm);
+                    this.Monitor.Log($"Valentina: player inventory full, dropped {item.Stack}x {item.DisplayName} by the farmhouse door.", LogLevel.Warn);
+                }
+            }
+            this.carry.Clear();
+        }
+
+        // ---------------- scanning ----------------
+
+        private List<WorkTarget> ScanWork(GameLocation farm)
+        {
+            var work = new List<WorkTarget>();
+            this.ScanLocation(farm, null, work);
+            foreach (Building building in farm.buildings)
+            {
+                GameLocation indoors = building.indoors.Value;
+                if (indoors is AnimalHouse)
+                    this.ScanLocation(indoors, building, work);
+            }
+            return work;
+        }
+
+        private void ScanLocation(GameLocation location, Building building, List<WorkTarget> work)
+        {
+            foreach (var pair in location.objects.Pairs)
+            {
+                Object obj = pair.Value;
+                if (obj == null || !this.IsGroundProduct(obj))
+                    continue;
+                var tile = new Point((int)pair.Key.X, (int)pair.Key.Y);
+                string key = $"ground:{location.Name}:{tile.X},{tile.Y}:{obj.ItemId}";
+                if (this.skippedToday.Contains(key))
+                    continue;
+                work.Add(new WorkTarget { Location = location, Building = building, Tile = tile, GroundObject = obj, Key = key });
+            }
+            foreach (FarmAnimal animal in location.Animals.Values)
+            {
+                if (animal == null || string.IsNullOrEmpty(animal.currentProduce.Value))
+                    continue;
+                string key = $"animal:{animal.myID.Value}";
+                if (this.skippedToday.Contains(key))
+                    continue;
+                work.Add(new WorkTarget
+                {
+                    Location = location,
+                    Building = building,
+                    Tile = new Point((int)animal.Tile.X, (int)animal.Tile.Y),
+                    Animal = animal,
+                    Key = key,
+                });
+            }
+        }
+
+        private bool IsGroundProduct(Object obj)
+        {
+            return obj.Category == Object.EggCategory
+                || obj.Category == Object.MilkCategory
+                || GroundProductIds.Contains(obj.ItemId);
+        }
+
+        // ---------------- update ----------------
+
+        public void Update(GameTime time)
+        {
+            if (this.Npc == null)
+                return;
+            GameLocation location = this.Npc.currentLocation;
+            if (location == null)
+                return;
+
+            // Clamp dt so lag spikes / time-speed mods can never teleport her.
+            double dt = Math.Min(time.ElapsedGameTime.TotalSeconds, 0.05);
+            if (dt <= 0)
+                return;
+
+            switch (this.state)
+            {
+                case State.Idle:
+                    this.UpdateIdle(location, dt);
+                    break;
+                case State.Walking:
+                    this.UpdateWalking(location, dt);
+                    break;
+                case State.CollectWait:
+                    this.UpdateCollectWait(location, dt);
+                    break;
+                case State.DepositWait:
+                    this.UpdateDepositWait(location, dt);
+                    break;
+            }
+        }
+
+        private void UpdateIdle(GameLocation location, double dt)
+        {
+            if (this.rescanTimer > 0)
+            {
+                this.rescanTimer -= dt;
+                return;
+            }
+
+            GameLocation farm = Game1.getFarm();
+            bool onFarm = location == farm;
+            Chest chest = ChestFinder.Find(farm, ChestFinder.TacoId);
+            List<WorkTarget> work = this.ScanWork(farm);
+            var workHere = work.Where(w => w.Location == location).ToList();
+
+            // Deposit trip: full hands, or nothing left to collect anywhere.
+            if (this.carry.Count > 0 && chest != null
+                && (this.CarryingCount >= 10 || work.Count == 0))
+            {
+                if (onFarm)
+                {
+                    if (this.TryWalkTo(location, new Point((int)chest.TileLocation.X, (int)chest.TileLocation.Y), Goal.GoDeposit, null))
+                        return;
+                }
+                else if (this.TryWalkToExit(location))
+                {
+                    return;
+                }
+            }
+
+            // Nearest work in the location she is in right now.
+            if (workHere.Count > 0)
+            {
+                if (this.TryChooseNearest(location, workHere))
+                    return;
+                // Work here but unreachable: wait and re-scan (gate may open).
+                this.rescanTimer = 5.0;
+                this.Monitor.Log($"Valentina: {workHere.Count} products in {location.Name} but none reachable right now, waiting.", LogLevel.Warn);
+                return;
+            }
+
+            // Nothing here: leave the building, or head to the next one with work.
+            if (!onFarm)
+            {
+                if (this.TryWalkToExit(location))
+                    return;
+                this.rescanTimer = 5.0;
+                return;
+            }
+
+            if (this.carry.Count > 0 && chest != null)
+            {
+                if (this.TryWalkTo(location, new Point((int)chest.TileLocation.X, (int)chest.TileLocation.Y), Goal.GoDeposit, null))
+                    return;
+            }
+
+            var buildingsWithWork = work.Where(w => w.Building != null)
+                .Select(w => w.Building).Distinct().ToList();
+            if (buildingsWithWork.Count > 0)
+            {
+                Building nearest = buildingsWithWork
+                    .OrderBy(b => Vector2.Distance(this.Npc.Tile, this.DoorTile(b).ToVector2()))
+                    .First();
+                if (this.TryWalkTo(location, this.DoorTile(nearest), Goal.EnterBuilding, nearest))
+                {
+                    this.Monitor.Log($"Valentina heading to {nearest.buildingType.Value} ({work.Count(w => w.Building == nearest)} products inside).", LogLevel.Info);
+                    return;
+                }
+                this.rescanTimer = 5.0;
+                this.Monitor.Log($"Valentina: cannot reach the door of {nearest.buildingType.Value}, waiting.", LogLevel.Warn);
+                return;
+            }
+
+            if (this.carry.Count > 0 && chest == null && !this.warnedNoChestToday)
+            {
+                this.warnedNoChestToday = true;
+                this.Monitor.Log($"Valentina: carrying {this.CarryingCount} products but no taco chest exists. Put her taco in a chest and she will deposit there; nothing will be lost meanwhile.", LogLevel.Warn);
+            }
+            this.rescanTimer = 5.0;
+        }
+
+        private Point DoorTile(Building building)
+        {
+            Point door = building.humanDoor.Value;
+            return new Point(building.tileX.Value + door.X, building.tileY.Value + door.Y);
+        }
+
+        private bool TryChooseNearest(GameLocation location, List<WorkTarget> workHere)
+        {
+            Point origin = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
+            var distances = new Dictionary<Point, int>();
+            var parents = new Dictionary<Point, Point>();
+            this.RunDijkstra(location, origin, distances, parents);
+
+            bool found = false;
+            double bestScore = double.MaxValue;
+            WorkTarget best = null;
+            Point bestStand = default;
+            foreach (WorkTarget candidate in workHere)
+            {
+                foreach (Point stand in this.StandTiles(candidate.Tile))
+                {
+                    if (!distances.TryGetValue(stand, out int cost))
+                        continue;
+                    double score = cost + (stand == candidate.Tile ? 4.0 : 0.0);
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        best = candidate;
+                        bestStand = stand;
+                        found = true;
+                    }
+                }
+            }
+            if (!found)
+                return false;
+
+            this.target = best;
+            this.chaseAttempts = 0;
+            this.StartWalking(location, parents, origin, bestStand, Goal.Collect);
+            this.Monitor.Log($"Valentina heading to {(best.Animal != null ? best.Animal.Name : best.GroundObject.DisplayName)} at {best.Tile} in {location.Name} (path {this.path.Count} tiles, {workHere.Count - 1} more here).", LogLevel.Debug);
+            return true;
+        }
+
+        private IEnumerable<Point> StandTiles(Point tile)
+        {
+            yield return new Point(tile.X, tile.Y + 1);
+            yield return new Point(tile.X, tile.Y - 1);
+            yield return new Point(tile.X - 1, tile.Y);
+            yield return new Point(tile.X + 1, tile.Y);
+            yield return tile;
+        }
+
+        private bool TryWalkTo(GameLocation location, Point destinationTile, Goal goal, Building building)
+        {
+            Point origin = new Point((int)this.Npc.Tile.X, (int)this.Npc.Tile.Y);
+            var distances = new Dictionary<Point, int>();
+            var parents = new Dictionary<Point, Point>();
+            this.RunDijkstra(location, origin, distances, parents);
+
+            bool found = false;
+            int bestCost = int.MaxValue;
+            Point bestStand = default;
+            foreach (Point stand in this.StandTiles(destinationTile))
+            {
+                if (distances.TryGetValue(stand, out int cost) && cost < bestCost)
+                {
+                    bestCost = cost;
+                    bestStand = stand;
+                    found = true;
+                }
+            }
+            if (!found)
+                return false;
+
+            this.pendingBuilding = building;
+            this.target = null;
+            this.StartWalking(location, parents, origin, bestStand, goal);
+            return true;
+        }
+
+        private bool TryWalkToExit(GameLocation indoors)
+        {
+            Warp exit = indoors.warps.FirstOrDefault(w => w.TargetName == "Farm")
+                        ?? indoors.warps.FirstOrDefault();
+            if (exit == null)
+            {
+                this.Monitor.Log($"Valentina: no exit warp found in {indoors.Name}, teleporting back to the farm.", LogLevel.Warn);
+                this.TransferTo(Game1.getFarm(), new Point(66, 15));
+                return true;
+            }
+            return this.TryWalkTo(indoors, new Point(exit.X, exit.Y), Goal.ExitBuilding, null);
+        }
+
+        private void StartWalking(GameLocation location, Dictionary<Point, Point> parents, Point origin, Point stand, Goal goal)
+        {
+            this.standTile = stand;
+            this.goal = goal;
+            this.path.Clear();
+            foreach (Point step in this.ReconstructPath(parents, origin, stand))
+                this.path.Enqueue(step);
+            this.targetTimer = 0;
+            this.repathTimer = 0;
+            this.targetTimeout = 10.0 + this.path.Count / Math.Max(0.5, this.Config.WalkTilesPerSecond) * 2.5;
+            this.state = State.Walking;
+        }
+
+        private void UpdateWalking(GameLocation location, double dt)
+        {
+            this.targetTimer += dt;
+            if (this.targetTimer > this.targetTimeout)
+            {
+                this.Monitor.Log($"Valentina: could not reach her goal ({this.goal}) in {this.targetTimeout:0}s, skipping it today.", LogLevel.Warn);
+                if (this.target != null)
+                    this.skippedToday.Add(this.target.Key);
+                this.path.Clear();
+                this.state = State.Idle;
+                this.goal = Goal.None;
+                this.target = null;
+                this.rescanTimer = 2.0;
+                return;
+            }
+
+            // Animals wander: if hers moved away, re-path to where it is now.
+            if (this.goal == Goal.Collect && this.target?.Animal != null)
+            {
+                this.repathTimer += dt;
+                Point animalTile = new Point((int)this.target.Animal.Tile.X, (int)this.target.Animal.Tile.Y);
+                if (this.repathTimer >= 1.0 && animalTile != this.target.Tile
+                    && Vector2.Distance(this.Npc.Tile, this.target.Animal.Tile) > 2f)
+                {
+                    this.repathTimer = 0;
+                    WorkTarget chased = this.target;
+                    chased.Tile = animalTile;
+                    if (++this.chaseAttempts > 5
+                        || !this.TryWalkTo(location, animalTile, Goal.Collect, null))
+                    {
+                        this.Monitor.Log($"Valentina: {chased.Animal.Name} keeps wandering off, skipping it today.", LogLevel.Warn);
+                        this.skippedToday.Add(chased.Key);
+                        this.state = State.Idle;
+                        this.goal = Goal.None;
+                        this.target = null;
+                        return;
+                    }
+                    this.target = chased; // TryWalkTo cleared it; restore for collect
+                    return;
+                }
+            }
+
+            while (this.path.Count > 0)
+            {
+                Point waypointTile = this.path.Peek();
+                Vector2 waypoint = new Vector2(waypointTile.X * Game1.tileSize, waypointTile.Y * Game1.tileSize);
+                if (Vector2.Distance(this.Npc.Position, waypoint) > 2f)
+                    break;
+                this.Npc.Position = waypoint;
+                this.path.Dequeue();
+            }
+
+            if (this.path.Count == 0)
+            {
+                this.OnArrived(location);
+                return;
+            }
+
+            Point nextTile = this.path.Peek();
+            if (this.TileStepCost(location, nextTile) < 0)
+            {
+                // Blocked after the path was computed: recompute once from here.
+                Point destination = this.goal == Goal.Collect && this.target != null
+                    ? this.target.Tile
+                    : this.standTile;
+                WorkTarget savedTarget = this.target;
+                Building savedBuilding = this.pendingBuilding;
+                Goal savedGoal = this.goal;
+                if (!this.TryWalkTo(location, destination, savedGoal, savedBuilding))
+                {
+                    this.Monitor.Log($"Valentina: way blocked at {nextTile} and no alternative route, skipping.", LogLevel.Warn);
+                    if (savedTarget != null)
+                        this.skippedToday.Add(savedTarget.Key);
+                    this.state = State.Idle;
+                    this.goal = Goal.None;
+                    this.target = null;
+                    this.rescanTimer = 2.0;
+                    return;
+                }
+                this.target = savedTarget;
+                return;
+            }
+
+            Vector2 dest = new Vector2(nextTile.X * Game1.tileSize, nextTile.Y * Game1.tileSize);
+            Vector2 step = dest - this.Npc.Position;
+            float stepDistance = step.Length();
+            float maxStep = (float)(Math.Max(0.5, this.Config.WalkTilesPerSecond) * Game1.tileSize * dt);
+            if (stepDistance > 0.01f)
+            {
+                Vector2 move = step / stepDistance * Math.Min(stepDistance, maxStep);
+                this.Npc.Position += move;
+                this.FaceDirection(move);
+                this.AnimateWalk(dt);
+            }
+        }
+
+        private void OnArrived(GameLocation location)
+        {
+            switch (this.goal)
+            {
+                case Goal.Collect:
+                    if (this.target != null)
+                        this.FaceToward(this.target.Tile);
+                    this.waitTimer = Math.Max(0.2, this.Config.SecondsPerTile);
+                    this.state = State.CollectWait;
+                    break;
+                case Goal.EnterBuilding:
+                {
+                    GameLocation indoors = this.pendingBuilding?.indoors.Value;
+                    if (indoors != null)
+                    {
+                        Warp exit = indoors.warps.FirstOrDefault(w => w.TargetName == "Farm")
+                                    ?? indoors.warps.FirstOrDefault();
+                        Point entry = exit != null ? new Point(exit.X, exit.Y - 1) : new Point(2, 2);
+                        if (this.TileStepCost(indoors, entry) < 0)
+                            entry = exit != null ? new Point(exit.X, exit.Y) : entry;
+                        this.Monitor.Log($"Valentina entered {this.pendingBuilding.buildingType.Value}.", LogLevel.Info);
+                        this.TransferTo(indoors, entry);
+                    }
+                    this.state = State.Idle;
+                    this.goal = Goal.None;
+                    this.rescanTimer = 0;
+                    break;
+                }
+                case Goal.ExitBuilding:
+                {
+                    Building building = Game1.getFarm().buildings
+                        .FirstOrDefault(b => b.indoors.Value == location);
+                    Point outside = building != null
+                        ? new Point(this.DoorTile(building).X, this.DoorTile(building).Y + 1)
+                        : new Point(66, 15);
+                    this.Monitor.Log($"Valentina left {location.Name} carrying {this.CarryingCount} products.", LogLevel.Info);
+                    this.TransferTo(Game1.getFarm(), outside);
+                    this.state = State.Idle;
+                    this.goal = Goal.None;
+                    this.rescanTimer = 0;
+                    break;
+                }
+                case Goal.GoDeposit:
+                    this.waitTimer = Math.Max(0.2, this.Config.SecondsPerTile);
+                    this.state = State.DepositWait;
+                    break;
+                default:
+                    this.state = State.Idle;
+                    break;
+            }
+        }
+
+        private void TransferTo(GameLocation destination, Point tile)
+        {
+            this.Npc.currentLocation?.characters.Remove(this.Npc);
+            this.Npc.Position = new Vector2(tile.X * Game1.tileSize, tile.Y * Game1.tileSize);
+            destination.addCharacter(this.Npc);
+            if (this.Npc.currentLocation != destination)
+                this.Npc.currentLocation = destination;
+            this.path.Clear();
+        }
+
+        private void UpdateCollectWait(GameLocation location, double dt)
+        {
+            this.waitTimer -= dt;
+            if (this.waitTimer > 0)
+                return;
+
+            WorkTarget target = this.target;
+            this.target = null;
+            this.goal = Goal.None;
+            this.state = State.Idle;
+            this.rescanTimer = 0;
+            if (target == null)
+                return;
+
+            // Only ever collect from right next to the product/animal.
+            Vector2 targetTile = target.Animal != null
+                ? target.Animal.Tile
+                : new Vector2(target.Tile.X, target.Tile.Y);
+            if (Vector2.Distance(this.Npc.Tile, targetTile) > 1.5f)
+            {
+                this.Monitor.Log("Valentina: product/animal moved out of reach, not collecting from a distance.", LogLevel.Debug);
+                return;
+            }
+
+            if (target.Animal != null)
+            {
+                FarmAnimal animal = target.Animal;
+                if (string.IsNullOrEmpty(animal.currentProduce.Value))
+                    return;
+                Item item = ItemRegistry.Create(animal.currentProduce.Value, 1, animal.produceQuality.Value);
+                if (item == null)
+                {
+                    this.Monitor.Log($"Valentina: could not create produce '{animal.currentProduce.Value}' from {animal.Name}, skipping it today.", LogLevel.Warn);
+                    this.skippedToday.Add(target.Key);
+                    return;
+                }
+                animal.currentProduce.Value = null;
+                this.carry.Add(item);
+                this.CollectedToday++;
+                this.PlaySound(location, "coin");
+                this.Monitor.Log($"Valentina collected {item.DisplayName} from {animal.Name} ({this.CollectedToday} today, carrying {this.CarryingCount}).", LogLevel.Info);
+            }
+            else
+            {
+                var key = new Vector2(target.Tile.X, target.Tile.Y);
+                if (!location.objects.TryGetValue(key, out Object obj) || obj != target.GroundObject)
+                    return; // already taken (e.g. by the player)
+                location.objects.Remove(key);
+                this.carry.Add(obj);
+                this.CollectedToday += obj.Stack;
+                this.PlaySound(location, "coin");
+                this.Monitor.Log($"Valentina picked up {obj.Stack}x {obj.DisplayName} at {target.Tile} in {location.Name} ({this.CollectedToday} today, carrying {this.CarryingCount}).", LogLevel.Info);
+            }
+            // Exactly one product per wait cycle; the next target is chosen
+            // only now, from her current position.
+        }
+
+        private void UpdateDepositWait(GameLocation location, double dt)
+        {
+            this.waitTimer -= dt;
+            if (this.waitTimer > 0)
+                return;
+            this.goal = Goal.None;
+            this.state = State.Idle;
+            this.rescanTimer = 0;
+
+            Chest chest = ChestFinder.Find(Game1.getFarm(), ChestFinder.TacoId);
+            if (chest == null)
+            {
+                this.Monitor.Log("Valentina: taco chest disappeared before depositing, keeping the products.", LogLevel.Warn);
+                return;
+            }
+            var remaining = new List<Item>();
+            int deposited = 0;
+            foreach (Item item in this.carry)
+            {
+                Item leftover = chest.addItem(item);
+                if (leftover == null)
+                {
+                    deposited += item.Stack;
+                    this.Monitor.Log($"Valentina deposited {item.Stack}x {item.DisplayName} in her taco chest.", LogLevel.Info);
+                }
+                else
+                {
+                    remaining.Add(leftover);
+                }
+            }
+            this.carry.Clear();
+            this.carry.AddRange(remaining);
+            if (remaining.Count > 0)
+                this.Monitor.Log($"Valentina: taco chest is full, still carrying {this.CarryingCount} products.", LogLevel.Warn);
+            else if (deposited > 0)
+                this.PlaySound(location, "coin");
+        }
+
+        private void PlaySound(GameLocation location, string sound)
+        {
+            if (Game1.currentLocation == location)
+                location.playSound(sound);
+        }
+
+        // ---------------- pathfinding (same approach as Gustavo) ----------------
+
+        private void RunDijkstra(GameLocation location, Point origin, Dictionary<Point, int> distances, Dictionary<Point, Point> parents)
+        {
+            int width = location.Map?.Layers?[0]?.LayerWidth ?? 0;
+            int height = location.Map?.Layers?[0]?.LayerHeight ?? 0;
+            var frontier = new PriorityQueue<Point, int>();
+            distances[origin] = 0;
+            frontier.Enqueue(origin, 0);
+
+            var directions = new[] { new Point(1, 0), new Point(-1, 0), new Point(0, 1), new Point(0, -1) };
+            while (frontier.TryDequeue(out Point current, out int currentCost))
+            {
+                if (currentCost > distances[current])
+                    continue;
+                foreach (Point direction in directions)
+                {
+                    var next = new Point(current.X + direction.X, current.Y + direction.Y);
+                    if (width > 0 && (next.X < 0 || next.Y < 0 || next.X >= width || next.Y >= height))
+                        continue;
+                    if (this.TileStepCost(location, next) < 0)
+                        continue;
+                    int newCost = currentCost + 1;
+                    if (!distances.TryGetValue(next, out int known) || newCost < known)
+                    {
+                        distances[next] = newCost;
+                        parents[next] = current;
+                        frontier.Enqueue(next, newCost);
+                    }
+                }
+            }
+        }
+
+        private List<Point> ReconstructPath(Dictionary<Point, Point> parents, Point origin, Point destination)
+        {
+            var steps = new List<Point>();
+            Point current = destination;
+            while (current != origin)
+            {
+                steps.Add(current);
+                if (!parents.TryGetValue(current, out Point parent))
+                    break;
+                current = parent;
+            }
+            steps.Reverse();
+            return steps;
+        }
+
+        private int TileStepCost(GameLocation location, Point tile)
+        {
+            return location.isTilePassable(new xTile.Dimensions.Location(tile.X, tile.Y), Game1.viewport) ? 1 : -1;
+        }
+
+        // ---------------- sprite helpers (same as Gustavo) ----------------
+
+        private void FaceDirection(Vector2 move)
+        {
+            int direction;
+            if (Math.Abs(move.X) > Math.Abs(move.Y))
+                direction = move.X > 0 ? 1 : 3; // right / left
+            else
+                direction = move.Y > 0 ? 2 : 0; // down / up
+            if (this.currentDirection != direction)
+            {
+                this.currentDirection = direction;
+                this.Npc.faceDirection(direction);
+            }
+        }
+
+        private void FaceToward(Point tile)
+        {
+            Vector2 delta = new Vector2(tile.X, tile.Y) - this.Npc.Tile;
+            if (delta.LengthSquared() > 0.01f)
+                this.FaceDirection(delta);
+            if (this.Npc.Sprite != null)
+                this.Npc.Sprite.CurrentFrame = this.SpriteRow() * 4;
+        }
+
+        // Sprite sheet rows are down/right/up/left, while facing values are up/right/down/left.
+        private int SpriteRow()
+        {
+            switch (this.currentDirection)
+            {
+                case 0: return 2; // up
+                case 1: return 1; // right
+                case 3: return 3; // left
+                default: return 0; // down
+            }
+        }
+
+        private void AnimateWalk(double dt)
+        {
+            if (this.Npc.Sprite == null)
+                return;
+            this.walkAnimTimer += dt;
+            int frame = (int)(this.walkAnimTimer * 6) % 4;
+            this.Npc.Sprite.CurrentFrame = this.SpriteRow() * 4 + frame;
+        }
     }
 }
